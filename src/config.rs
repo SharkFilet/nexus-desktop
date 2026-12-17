@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs;
 use std::path::PathBuf;
 
@@ -240,6 +241,7 @@ impl AppConfig {
             .join("config.json")
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn load_or_default() -> Self {
         let path = Self::config_path();
         if let Ok(raw) = fs::read_to_string(&path) {
@@ -250,6 +252,7 @@ impl AppConfig {
         Self::default()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn save(&self) -> Result<(), String> {
         let path = Self::config_path();
         if let Some(parent) = path.parent() {
@@ -264,6 +267,19 @@ impl AppConfig {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
         }
+        Ok(())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn load_or_default() -> Self {
+        Self {
+            theme: "lcars".to_string(),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn save(&self) -> Result<(), String> {
         Ok(())
     }
 

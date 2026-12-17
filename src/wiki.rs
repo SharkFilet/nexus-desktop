@@ -1,4 +1,6 @@
+#[cfg(not(target_arch = "wasm32"))]
 use serde::Deserialize;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -14,6 +16,7 @@ pub struct WikiArticle {
     pub text: String,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Deserialize)]
 struct KiwixSuggestItem {
     #[serde(default)]
@@ -22,6 +25,7 @@ struct KiwixSuggestItem {
     path: String,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn discover_book(base_url: &str) -> Result<String, String> {
     let url = format!("{}/catalog/v2/entries?count=-1", base_url.trim_end_matches('/'));
     let agent = ureq::AgentBuilder::new()
@@ -48,6 +52,7 @@ pub fn discover_book(base_url: &str) -> Result<String, String> {
     Err("No ZIM book found in Kiwix catalog".to_string())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn search_wiki(base_url: &str, book: &str, query: &str) -> Result<Vec<WikiHit>, String> {
     let q = query.trim();
     if q.is_empty() {
@@ -85,6 +90,7 @@ pub fn search_wiki(base_url: &str, book: &str, query: &str) -> Result<Vec<WikiHi
         .collect())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_article(base_url: &str, book: &str, path: &str, title: &str) -> Result<WikiArticle, String> {
     let clean_path = path.trim_start_matches('/');
     let url = format!(
@@ -111,6 +117,7 @@ pub fn fetch_article(base_url: &str, book: &str, path: &str, title: &str) -> Res
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn clean_wiki_html(html: &str) -> String {
     let mut no_scripts = String::with_capacity(html.len());
     let lower = html.to_lowercase();
@@ -184,6 +191,7 @@ fn clean_wiki_html(html: &str) -> String {
         .join("\n\n")
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn url_encode(input: &str) -> String {
     let mut out = String::new();
     for b in input.as_bytes() {
@@ -196,4 +204,69 @@ fn url_encode(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(target_arch = "wasm32")]
+const DEMO_WIKI_ENTRIES: &[(&str, &str, &str)] = &[
+    (
+        "Offline-First Software",
+        "A/Offline-First_Software",
+        "Offline-first software is designed so core features work without continuous internet access, storing data locally and syncing opportunistically when a LAN or peer server is available.\n\nNexus Desktop implements this architecture using direct SQLite snapshots, local audio playback, and localhost Kiwix encyclopedia access.",
+    ),
+    (
+        "Home Media Server",
+        "A/Home_Media_Server",
+        "A home media server stores personal music, photo archives, and documents on hardware you own rather than renting cloud storage.\n\nTypical lightweight stacks pair Samba for file shares, Navidrome for music indexing, Kiwix for ZIM encyclopedias, and Ollama for private local AI.",
+    ),
+    (
+        "Starship Console Interface Design",
+        "A/Console_Design",
+        "Retro-futuristic modular console interfaces organize navigation into color-coded pill blocks, horizontal telemetry dividers, pure black high-contrast canvases, and large touch-friendly controls for rapid at-a-glance status.",
+    ),
+    (
+        "Rust (Programming Language)",
+        "A/Rust_Language",
+        "Rust compiles directly to fast, memory-safe native binaries on Linux and macOS as well as WebAssembly for browser previews — powering the entire Nexus Desktop shell without Electron or browser runtime bloat.",
+    ),
+];
+
+#[cfg(target_arch = "wasm32")]
+pub fn discover_book(_base_url: &str) -> Result<String, String> {
+    Ok("wikipedia_demo_preview".to_string())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn search_wiki(_base_url: &str, _book: &str, query: &str) -> Result<Vec<WikiHit>, String> {
+    let q = query.trim().to_lowercase();
+    Ok(DEMO_WIKI_ENTRIES
+        .iter()
+        .filter(|(t, _, b)| {
+            q.is_empty() || t.to_lowercase().contains(&q) || b.to_lowercase().contains(&q)
+        })
+        .map(|(t, p, _)| WikiHit {
+            title: (*t).to_string(),
+            path: (*p).to_string(),
+        })
+        .collect())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn fetch_article(
+    _base_url: &str,
+    _book: &str,
+    path: &str,
+    title: &str,
+) -> Result<WikiArticle, String> {
+    let body = DEMO_WIKI_ENTRIES
+        .iter()
+        .find(|(_, p, _)| *p == path)
+        .map(|(_, _, b)| (*b).to_string())
+        .unwrap_or_else(|| {
+            "Sample encyclopedia preview article. Connect a real Kiwix `.zim` server in the native desktop build to search millions of full offline articles.".to_string()
+        });
+    Ok(WikiArticle {
+        title: title.to_string(),
+        path: path.to_string(),
+        text: body,
+    })
 }

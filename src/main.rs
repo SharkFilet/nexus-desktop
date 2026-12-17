@@ -1,5 +1,6 @@
 mod ai;
 mod audio;
+mod compat;
 mod config;
 mod data;
 mod theme;
@@ -8,14 +9,18 @@ mod voice;
 mod wiki;
 
 use crate::config::AppConfig;
+use crate::ui::NexusApp;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::data::{
     list_vault_dir, load_media_meta, load_music_catalog, load_research_catalog,
     query_media_assets, read_keepawake_status,
 };
-use crate::ui::NexusApp;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::wiki::discover_book;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 
+#[cfg(not(target_arch = "wasm32"))]
 fn run_self_test(cfg: &AppConfig) -> Result<(), String> {
     let music = load_music_catalog(cfg);
     if let Some(e) = &music.error {
@@ -70,6 +75,7 @@ fn run_self_test(cfg: &AppConfig) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result<()> {
     let cfg = AppConfig::load_or_default();
     let args: Vec<String> = std::env::args().collect();
@@ -122,4 +128,40 @@ fn main() -> eframe::Result<()> {
             )))
         }),
     )
+}
+
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    use wasm_bindgen::JsCast;
+
+    console_error_panic_hook::set_once();
+
+    wasm_bindgen_futures::spawn_local(async {
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+        let Some(document) = window.document() else {
+            return;
+        };
+        let Some(elem) = document.get_element_by_id("nexus_canvas") else {
+            return;
+        };
+        let Ok(canvas) = elem.dyn_into::<web_sys::HtmlCanvasElement>() else {
+            return;
+        };
+
+        let _ = eframe::WebRunner::new()
+            .start(
+                canvas,
+                eframe::WebOptions::default(),
+                Box::new(|cc| {
+                    let mut cfg = AppConfig::load_or_default();
+                    cfg.theme = "lcars".to_string();
+                    Ok(Box::new(NexusApp::new_with_mode(
+                        cc, cfg, false, None, true,
+                    )))
+                }),
+            )
+            .await;
+    });
 }

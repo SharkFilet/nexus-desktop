@@ -1,15 +1,21 @@
+#[cfg(not(target_arch = "wasm32"))]
 use std::process::{Child, Command, Stdio};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread::{self, JoinHandle};
-
-#[cfg(not(target_os = "macos"))]
-use std::io::{Read, Write};
-#[cfg(not(target_os = "macos"))]
-use std::time::Duration;
 
 #[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
+#[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+use std::io::{Read, Write};
+#[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+use std::time::Duration;
+
+#[cfg(target_arch = "wasm32")]
+use crate::compat::Instant;
 
 #[derive(Debug, Clone)]
 pub struct AudioSnapshot {
@@ -26,6 +32,7 @@ pub struct AudioSnapshot {
     pub error: Option<String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct SharedState {
     stop_flag: AtomicBool,
     paused: AtomicBool,
@@ -38,6 +45,7 @@ struct SharedState {
     pid2: AtomicU32,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub struct AudioPlayer {
     current_id: String,
     current_path: String,
@@ -51,6 +59,7 @@ pub struct AudioPlayer {
     worker: Option<JoinHandle<()>>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl AudioPlayer {
     pub fn new() -> Self {
         Self {
@@ -223,12 +232,14 @@ impl AudioPlayer {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for AudioPlayer {
     fn drop(&mut self) {
         self.stop();
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn kill_pid(pid: u32) {
     if pid > 0 {
         let _ = Command::new("kill")
@@ -239,12 +250,13 @@ fn kill_pid(pid: u32) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn cleanup_child(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
 fn stream_audio(path: String, _start_sec: f64, shared: Arc<SharedState>) {
     let vol = f32::from_bits(shared.volume_bits.load(Ordering::Relaxed)).clamp(0.0, 1.5);
     let mut child = match Command::new("/usr/bin/afplay")
@@ -291,7 +303,7 @@ fn stream_audio(path: String, _start_sec: f64, shared: Arc<SharedState>) {
     shared.pid1.store(0, Ordering::Relaxed);
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
 fn stream_audio(path: String, start_sec: f64, shared: Arc<SharedState>) {
     let mut ff_cmd = Command::new("ffmpeg");
     ff_cmd.args(["-v", "error", "-nostdin"]);
@@ -423,4 +435,145 @@ fn stream_audio(path: String, start_sec: f64, shared: Arc<SharedState>) {
     }
     shared.pid1.store(0, Ordering::Relaxed);
     shared.pid2.store(0, Ordering::Relaxed);
+}
+
+#[cfg(target_arch = "wasm32")]
+pub struct AudioPlayer {
+    current_id: String,
+    title: String,
+    artist: String,
+    album: String,
+    cover_path: Option<String>,
+    duration_sec: f64,
+    volume: f32,
+    playing: bool,
+    paused: bool,
+    base_elapsed: f64,
+    started_at: Option<Instant>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl AudioPlayer {
+    pub fn new() -> Self {
+        Self {
+            current_id: String::new(),
+            title: String::new(),
+            artist: String::new(),
+            album: String::new(),
+            cover_path: None,
+            duration_sec: 0.0,
+            volume: 0.85,
+            playing: false,
+            paused: false,
+            base_elapsed: 0.0,
+            started_at: None,
+        }
+    }
+
+    pub fn volume(&self) -> f32 {
+        self.volume
+    }
+
+    pub fn set_volume(&mut self, vol: f32) {
+        self.volume = vol.clamp(0.0, 1.5);
+    }
+
+    pub fn play(
+        &mut self,
+        track_id: String,
+        _path: String,
+        title: String,
+        artist: String,
+        album: String,
+        cover_path: Option<String>,
+        duration_sec: f64,
+        start_sec: f64,
+    ) {
+        self.current_id = track_id;
+        self.title = title;
+        self.artist = artist;
+        self.album = album;
+        self.cover_path = cover_path;
+        self.duration_sec = duration_sec;
+        self.playing = true;
+        self.paused = false;
+        self.base_elapsed = start_sec.max(0.0);
+        self.started_at = Some(Instant::now());
+    }
+
+    fn current_elapsed(&self) -> f64 {
+        if !self.playing {
+            return 0.0;
+        }
+        let live = if !self.paused {
+            self.started_at
+                .map(|t| t.elapsed().as_secs_f64())
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        (self.base_elapsed + live).min(self.duration_sec.max(1.0))
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        if !self.playing || self.paused == paused {
+            return;
+        }
+        if paused {
+            self.base_elapsed = self.current_elapsed();
+            self.paused = true;
+            self.started_at = None;
+        } else {
+            self.paused = false;
+            self.started_at = Some(Instant::now());
+        }
+    }
+
+    pub fn toggle_pause(&mut self) {
+        self.set_paused(!self.paused);
+    }
+
+    pub fn seek(&mut self, sec: f64) {
+        if !self.playing {
+            return;
+        }
+        self.base_elapsed = sec.clamp(0.0, self.duration_sec.max(1.0));
+        self.started_at = if self.paused {
+            None
+        } else {
+            Some(Instant::now())
+        };
+    }
+
+    pub fn stop(&mut self) {
+        self.playing = false;
+        self.paused = false;
+        self.base_elapsed = 0.0;
+        self.started_at = None;
+        self.current_id.clear();
+        self.title.clear();
+        self.artist.clear();
+        self.album.clear();
+        self.cover_path = None;
+        self.duration_sec = 0.0;
+    }
+
+    pub fn snapshot(&self) -> AudioSnapshot {
+        let elapsed_sec = self.current_elapsed();
+        let finished_naturally =
+            self.playing && !self.paused && self.duration_sec > 0.0 && elapsed_sec >= self.duration_sec;
+        AudioSnapshot {
+            track_id: self.current_id.clone(),
+            title: self.title.clone(),
+            artist: self.artist.clone(),
+            album: self.album.clone(),
+            cover_path: self.cover_path.clone(),
+            duration_sec: self.duration_sec,
+            elapsed_sec,
+            playing: self.playing,
+            paused: self.paused,
+            finished_naturally,
+            error: None,
+        }
+    }
 }

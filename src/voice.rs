@@ -1,8 +1,13 @@
 use crate::config::AppConfig;
+#[cfg(not(target_arch = "wasm32"))]
 use serde::Deserialize;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::{BufRead, BufReader};
+#[cfg(not(target_arch = "wasm32"))]
 use std::process::{Child, Command, Stdio};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::{self, Receiver};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread;
 
 #[derive(Debug, Clone)]
@@ -29,6 +34,7 @@ pub enum VoiceAction {
     AskAi(String),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Deserialize)]
 struct RawHelperEvent {
     #[serde(rename = "type")]
@@ -37,12 +43,14 @@ struct RawHelperEvent {
     text: String,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub struct VoiceController {
     child: Option<Child>,
     rx: Option<Receiver<VoiceEvent>>,
     pub mode_wake: bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl VoiceController {
     pub fn new() -> Self {
         Self {
@@ -144,12 +152,14 @@ impl VoiceController {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for VoiceController {
     fn drop(&mut self) {
         self.stop();
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn list_audio_inputs() -> Vec<(String, String)> {
     #[cfg(target_os = "linux")]
     {
@@ -205,6 +215,7 @@ pub fn list_audio_inputs() -> Vec<(String, String)> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn speak_text(cfg: &AppConfig, text: &str) {
     if cfg.voice.tts_cmd.is_empty() || text.trim().is_empty() {
         return;
@@ -221,6 +232,42 @@ pub fn speak_text(cfg: &AppConfig, text: &str) {
         .stderr(Stdio::null());
     let _ = cmd.spawn();
 }
+
+#[cfg(target_arch = "wasm32")]
+pub struct VoiceController {
+    pub mode_wake: bool,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl VoiceController {
+    pub fn new() -> Self {
+        Self { mode_wake: false }
+    }
+
+    pub fn is_running(&self) -> bool {
+        false
+    }
+
+    pub fn start(&mut self, _cfg: &AppConfig, _wake_mode: bool) -> Result<(), String> {
+        Err("Microphone voice control runs in the native Linux/macOS binary.".to_string())
+    }
+
+    pub fn poll(&mut self) -> Vec<VoiceEvent> {
+        Vec::new()
+    }
+
+    pub fn stop(&mut self) {
+        self.mode_wake = false;
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn list_audio_inputs() -> Vec<(String, String)> {
+    Vec::new()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn speak_text(_cfg: &AppConfig, _text: &str) {}
 
 pub fn parse_voice_command(raw: &str) -> VoiceAction {
     let text = raw.trim();

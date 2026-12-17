@@ -27,7 +27,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use crate::compat::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 fn brighten_color(c: Color32, delta: u8) -> Color32 {
     Color32::from_rgb(
@@ -424,6 +425,7 @@ struct ScreenshotRunner {
 
 impl ScreenshotRunner {
     fn new(out_dir: PathBuf, demo_mode: bool) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
         let _ = std::fs::create_dir_all(&out_dir);
         let steps = if demo_mode {
             vec![
@@ -1085,6 +1087,7 @@ impl NexusApp {
         if let Some(&track_idx) = self.music_queue.get(qpos) {
             if let Some(t) = self.music.tracks.get(track_idx) {
                 let path = t.full_path.clone();
+                #[cfg(not(target_arch = "wasm32"))]
                 if !Path::new(&path).exists() {
                     self.toast(format!("Missing file: {}", path));
                     return;
@@ -1366,6 +1369,7 @@ impl NexusApp {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn load_texture_from_path(
     ctx: &egui::Context,
     name: &str,
@@ -1383,6 +1387,16 @@ fn load_texture_from_path(
     let size = [rgba.width() as usize, rgba.height() as usize];
     let color_img = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
     Some(ctx.load_texture(name, color_img, TextureOptions::LINEAR))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn load_texture_from_path(
+    _ctx: &egui::Context,
+    _name: &str,
+    _path: &str,
+    _max_dim: Option<u32>,
+) -> Option<TextureHandle> {
+    None
 }
 
 impl NexusApp {
@@ -1429,10 +1443,12 @@ impl NexusApp {
                         {
                             self.tab = Tab::System;
                         }
-                        let ka_lbl = if self.health.keepawake.inhibited {
-                            "AWAKE"
+                        let ka_lbl = if cfg!(target_arch = "wasm32") {
+                            "BROWSER DEMO".to_string()
+                        } else if self.health.keepawake.inhibited {
+                            "AWAKE".to_string()
                         } else {
-                            "READY"
+                            "READY".to_string()
                         };
                         ui.label(
                             RichText::new(format!(
@@ -1937,6 +1953,7 @@ impl eframe::App for NexusApp {
             });
             if runner.requested {
                 if let Some(img) = captured {
+                    #[cfg(not(target_arch = "wasm32"))]
                     if let Some(step) = runner.steps.get(runner.index) {
                         let out_path = runner.out_dir.join(step.filename);
                         let _ = image::save_buffer(
@@ -1947,6 +1964,8 @@ impl eframe::App for NexusApp {
                             image::ColorType::Rgba8,
                         );
                     }
+                    #[cfg(target_arch = "wasm32")]
+                    let _ = img;
                     runner.index += 1;
                     runner.applied = false;
                     runner.wait_frames = 0;

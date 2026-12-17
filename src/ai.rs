@@ -1,10 +1,17 @@
-use crate::config::{AiConfig, AiProvider, AppConfig};
+use crate::config::{AiConfig, AppConfig};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::config::AiProvider;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::data::search_research_passages;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::wiki::{discover_book, fetch_article, search_wiki};
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_arch = "wasm32"))]
 use serde_json::{json, Value};
 use std::sync::mpsc::{self, Receiver};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -19,6 +26,7 @@ pub enum AiReply {
     Error(String),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn list_local_models(cfg: &AiConfig) -> Result<Vec<String>, String> {
     let base = cfg.base_url.trim_end_matches('/');
     let agent = ureq::AgentBuilder::new()
@@ -79,6 +87,7 @@ pub fn list_local_models(cfg: &AiConfig) -> Result<Vec<String>, String> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn ask_ai_async(
     app_cfg: AppConfig,
     history: Vec<ChatMessage>,
@@ -96,6 +105,7 @@ pub fn ask_ai_async(
     rx
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn gather_local_context(cfg: &AppConfig, query: &str) -> String {
     let mut ctx = String::new();
     let passages = search_research_passages(cfg, query, 3);
@@ -123,6 +133,7 @@ fn gather_local_context(cfg: &AppConfig, query: &str) -> String {
     ctx
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn run_ai_request(
     app_cfg: &AppConfig,
     history: &[ChatMessage],
@@ -266,4 +277,29 @@ fn run_ai_request(
                 .ok_or_else(|| format!("Unexpected Anthropic response: {}", v))
         }
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn list_local_models(_cfg: &AiConfig) -> Result<Vec<String>, String> {
+    Ok(vec![
+        "qwen2.5:0.5b (demo)".to_string(),
+        "llama3.2:3b (demo)".to_string(),
+    ])
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn ask_ai_async(
+    app_cfg: AppConfig,
+    _history: Vec<ChatMessage>,
+    user_prompt: String,
+) -> Receiver<AiReply> {
+    let (tx, rx) = mpsc::channel();
+    let msg = format!(
+        "[Browser Preview · Simulated {}]\n\nIn the native Linux/macOS binary, your prompt (\"{}\") runs against local Ollama (`{}`), local llama.cpp/LM Studio, or your own OpenAI/Gemini/Claude API key with optional Offline Wiki & Research grounding.",
+        app_cfg.ai.provider.label(),
+        user_prompt.trim(),
+        app_cfg.ai.base_url
+    );
+    let _ = tx.send(AiReply::Success(msg));
+    rx
 }

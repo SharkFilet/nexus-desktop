@@ -1,13 +1,9 @@
 use crate::config::{AppConfig, LauncherApp};
-use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
 
 #[derive(Debug, Clone)]
 pub struct MusicLibrary {
@@ -179,6 +175,16 @@ pub fn format_ym_heading(ym: &str) -> String {
         ym.to_string()
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+mod native_backend {
+    use super::*;
+    use rusqlite::{Connection, OpenFlags};
+    use std::collections::HashMap;
+    use std::fs;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::UNIX_EPOCH;
 
 static DB_SYNC_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
@@ -1120,6 +1126,210 @@ pub fn read_system_health(cfg: &AppConfig) -> SystemHealth {
     h.keepawake = read_keepawake_status(cfg);
     h
 }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use native_backend::*;
+
+#[cfg(target_arch = "wasm32")]
+mod wasm_backend {
+    use super::*;
+
+    pub fn cached_db_path(source_path: &str) -> PathBuf {
+        PathBuf::from(source_path)
+    }
+
+    pub fn sync_remote_dbs_async(_cfg: &AppConfig, _done_flag: Arc<AtomicBool>) {}
+
+    pub fn load_music_catalog(_cfg: &AppConfig) -> MusicCatalog {
+        MusicCatalog {
+            libraries: vec![],
+            playlists: vec![],
+            tracks: vec![],
+            error: None,
+        }
+    }
+
+    pub fn find_cover_in_track_dir(_track_path: &str) -> Option<String> {
+        None
+    }
+
+    pub fn load_media_meta(_cfg: &AppConfig) -> MediaCatalog {
+        MediaCatalog {
+            collections: vec!["All".to_string(), "Studio".to_string(), "Field".to_string()],
+            timeline: vec![],
+            total_count: 0,
+            error: None,
+        }
+    }
+
+    pub fn query_media_timeline(
+        _cfg: &AppConfig,
+        _collection: Option<&str>,
+        _kind: Option<&str>,
+    ) -> Vec<TimelineMonth> {
+        vec![
+            TimelineMonth {
+                ym: "2026-12".to_string(),
+                year: "2026".to_string(),
+                month_short: "Dec".to_string(),
+                month_label: "December 2026".to_string(),
+                count: 4,
+            },
+            TimelineMonth {
+                ym: "2026-11".to_string(),
+                year: "2026".to_string(),
+                month_short: "Nov".to_string(),
+                month_label: "November 2026".to_string(),
+                count: 2,
+            },
+        ]
+    }
+
+    pub fn query_media_assets(
+        _cfg: &AppConfig,
+        collection: Option<&str>,
+        kind: Option<&str>,
+        ym_filter: Option<&str>,
+        search: &str,
+        _limit: usize,
+    ) -> Vec<MediaAsset> {
+        let samples = [
+            ("studio_desk_01.jpg", "photo", "2026-12-14", "2026-12", "Studio", 2_450_000),
+            ("modular_patch_v2.png", "photo", "2026-12-09", "2026-12", "Studio", 1_820_000),
+            ("field_recording.mp4", "video", "2026-12-04", "2026-12", "Field", 18_400_000),
+            ("harbor_dusk.jpg", "photo", "2026-12-01", "2026-12", "Field", 3_120_000),
+            ("synth_bench.jpg", "photo", "2026-11-22", "2026-11", "Studio", 2_190_000),
+            ("autumn_ridge.jpg", "photo", "2026-11-11", "2026-11", "Field", 2_870_000),
+        ];
+        let q = search.trim().to_lowercase();
+        samples
+            .iter()
+            .enumerate()
+            .filter(|(_, (name, k, _, ym, col, _))| {
+                let col_ok = collection.map(|c| c == "All" || c.is_empty() || c == *col).unwrap_or(true);
+                let kind_ok = kind.map(|kk| kk == "all" || kk.is_empty() || kk == *k).unwrap_or(true);
+                let ym_ok = ym_filter.map(|y| y == *ym).unwrap_or(true);
+                let q_ok = q.is_empty() || name.to_lowercase().contains(&q);
+                col_ok && kind_ok && ym_ok && q_ok
+            })
+            .map(|(i, (name, k, date, ym, col, size))| MediaAsset {
+                id: format!("demo-media-{}", i + 1),
+                path: format!("Vault/{}/{}", col, name),
+                name: (*name).to_string(),
+                kind: (*k).to_string(),
+                ext: name.rsplit('.').next().unwrap_or("jpg").to_string(),
+                date: (*date).to_string(),
+                ym: (*ym).to_string(),
+                collection: (*col).to_string(),
+                size: *size,
+                full_path: String::new(),
+                thumb_path: String::new(),
+            })
+            .collect()
+    }
+
+    pub fn load_research_catalog(_cfg: &AppConfig) -> ResearchCatalog {
+        ResearchCatalog {
+            docs: vec![],
+            passage_count: 0,
+            error: None,
+        }
+    }
+
+    pub fn search_research_passages(_cfg: &AppConfig, query: &str, _limit: usize) -> Vec<ResearchPassage> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return vec![];
+        }
+        let notes = [
+            (
+                "Home Media Server Topology",
+                "Architecture · Section 1",
+                "Mount your Samba Vault share on desktop clients and keep SQLite indexes cached locally under ~/.cache/nexus-desktop/db for instant search and scrolling.",
+            ),
+            (
+                "Offline Kiwix & Ollama Guide",
+                "Operations · Section 2",
+                "Run kiwix-serve on 127.0.0.1:8787 and Ollama on 127.0.0.1:11434, then forward both ports over encrypted SSH tunnels from laptops and tablets.",
+            ),
+        ];
+        notes
+            .iter()
+            .filter(|(t, _, b)| t.to_lowercase().contains(&q) || b.to_lowercase().contains(&q))
+            .map(|(t, loc, b)| ResearchPassage {
+                title: (*t).to_string(),
+                locator: (*loc).to_string(),
+                body: (*b).to_string(),
+            })
+            .collect()
+    }
+
+    pub fn list_vault_dir(_cfg: &AppConfig, _dir: &Path, _filter: &str) -> Result<Vec<VaultEntry>, String> {
+        Ok(vec![
+            VaultEntry {
+                name: "01_Music_Library".to_string(),
+                path: PathBuf::from("~/Vault/01_Music_Library"),
+                is_dir: true,
+                size: 0,
+            },
+            VaultEntry {
+                name: "02_Photos_Archive".to_string(),
+                path: PathBuf::from("~/Vault/02_Photos_Archive"),
+                is_dir: true,
+                size: 0,
+            },
+            VaultEntry {
+                name: "README.md".to_string(),
+                path: PathBuf::from("~/Vault/README.md"),
+                is_dir: false,
+                size: 4096,
+            },
+        ])
+    }
+
+    pub fn read_text_preview(_path: &str, _max_bytes: usize) -> String {
+        "# Nexus Vault Preview\n\nThis browser demo shows sample files and metadata.\n\nWhen you build or run the native Linux / macOS binary, your real Markdown, JSON, YAML, HTML, audio, and photo archives open directly from local disk or mounted SMB shares.".to_string()
+    }
+
+    pub fn read_keepawake_status(_cfg: &AppConfig) -> KeepAwakeStatus {
+        KeepAwakeStatus::default()
+    }
+
+    pub fn set_keepawake_force(_cfg: &AppConfig, _enabled: bool) {}
+
+    pub fn toggle_touchscreen(_cfg: &AppConfig, enable: bool) -> Result<bool, String> {
+        Ok(enable)
+    }
+
+    pub fn launch_app(_cfg: &AppConfig, _entry: &LauncherApp) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn open_with_system(_path: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn read_system_health(_cfg: &AppConfig) -> SystemHealth {
+        SystemHealth {
+            mem_used_gb: 3.2,
+            mem_total_gb: 16.0,
+            disk_avail_gb: 420.5,
+            disk_total_gb: 1000.0,
+            load_avg: "0.42 0.38 0.31".to_string(),
+            touchscreen_on: None,
+            services: vec![
+                ("ollama".to_string(), "active".to_string()),
+                ("kiwix-serve".to_string(), "active".to_string()),
+                ("smbd".to_string(), "active".to_string()),
+            ],
+            keepawake: KeepAwakeStatus::default(),
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub use wasm_backend::*;
 
 pub fn format_duration(sec: f64) -> String {
     let total = sec.max(0.0) as u64;
