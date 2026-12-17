@@ -14,7 +14,7 @@ use crate::data::{
 };
 use crate::ui::NexusApp;
 use crate::wiki::discover_book;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn run_self_test(cfg: &AppConfig) -> Result<(), String> {
     let music = load_music_catalog(cfg);
@@ -81,8 +81,26 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
-    let fullscreen = args.iter().any(|a| a == "--fullscreen");
-    let title = cfg.app_title.clone();
+    let qa_dir = args
+        .windows(2)
+        .find(|w| w[0] == "--qa-screenshots")
+        .map(|w| PathBuf::from(&w[1]));
+    let demo_dir = args
+        .windows(2)
+        .find(|w| w[0] == "--demo-screenshots")
+        .map(|w| PathBuf::from(&w[1]));
+    let (screenshot_dir, demo_mode) = if let Some(d) = demo_dir {
+        (Some(d), true)
+    } else {
+        (qa_dir, false)
+    };
+
+    let fullscreen = args.iter().any(|a| a == "--fullscreen") && screenshot_dir.is_none();
+    let title = if demo_mode {
+        "Nexus Desktop".to_string()
+    } else {
+        cfg.app_title.clone()
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(&title)
@@ -94,6 +112,14 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         &title,
         options,
-        Box::new(move |cc| Ok(Box::new(NexusApp::new(cc, cfg, fullscreen)))),
+        Box::new(move |cc| {
+            Ok(Box::new(NexusApp::new_with_mode(
+                cc,
+                cfg,
+                fullscreen,
+                screenshot_dir,
+                demo_mode,
+            )))
+        }),
     )
 }

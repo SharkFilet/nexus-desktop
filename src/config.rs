@@ -154,6 +154,8 @@ pub struct AppConfig {
     pub app_title: String,
     #[serde(default = "default_theme")]
     pub theme: String,
+    #[serde(default = "default_player_mode")]
+    pub player_mode: String,
     #[serde(default)]
     pub music_db_path: String,
     #[serde(default)]
@@ -192,6 +194,10 @@ fn default_theme() -> String {
     "dark".to_string()
 }
 
+fn default_player_mode() -> String {
+    "bottom".to_string()
+}
+
 fn default_wiki_url() -> String {
     "http://127.0.0.1:8787".to_string()
 }
@@ -206,6 +212,7 @@ impl Default for AppConfig {
         Self {
             app_title: default_title(),
             theme: default_theme(),
+            player_mode: default_player_mode(),
             music_db_path: format!("{}/Music/navidrome.db", home),
             media_db_path: format!("{}/.local/share/nexus-media/media.sqlite3", home),
             media_thumbs_dir: format!("{}/.local/share/nexus-media/thumbnails", home),
