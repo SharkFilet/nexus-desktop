@@ -114,6 +114,8 @@ pub struct VoiceConfig {
     #[serde(default = "default_wake_word")]
     pub wake_word: String,
     #[serde(default)]
+    pub input_device: String,
+    #[serde(default)]
     pub helper_cmd: Vec<String>,
     #[serde(default)]
     pub tts_cmd: Vec<String>,
@@ -128,6 +130,7 @@ impl Default for VoiceConfig {
         Self {
             enabled: true,
             wake_word: default_wake_word(),
+            input_device: String::new(),
             helper_cmd: vec![],
             tts_cmd: default_tts_cmd(),
         }

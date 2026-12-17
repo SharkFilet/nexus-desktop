@@ -10,7 +10,9 @@ use crate::data::{
     TimelineMonth, VaultEntry,
 };
 use crate::theme::ThemeMode;
-use crate::voice::{parse_voice_command, speak_text, VoiceAction, VoiceController, VoiceEvent};
+use crate::voice::{
+    list_audio_inputs, parse_voice_command, speak_text, VoiceAction, VoiceController, VoiceEvent,
+};
 use crate::wiki::{discover_book, fetch_article, search_wiki, WikiArticle, WikiHit};
 use egui::{Color32, ColorImage, Key, RichText, TextureHandle, TextureOptions, Vec2};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -116,6 +118,7 @@ pub struct NexusApp {
     voice: VoiceController,
     voice_status: String,
     voice_last_heard: String,
+    audio_inputs: Vec<(String, String)>,
 
     // System
     health: SystemHealth,
@@ -148,6 +151,7 @@ impl NexusApp {
             }
         };
 
+        let voice_enabled = cfg.voice.enabled;
         let mut app = Self {
             cfg,
             tab: Tab::Hub,
@@ -203,8 +207,13 @@ impl NexusApp {
             ai_models_status: String::new(),
             show_api_key: false,
             voice: VoiceController::new(),
-            voice_status: "Idle".to_string(),
+            voice_status: if voice_enabled {
+                "Idle".to_string()
+            } else {
+                "Disabled".to_string()
+            },
             voice_last_heard: String::new(),
+            audio_inputs: list_audio_inputs(),
             health,
             last_health_poll: Instant::now(),
         };
@@ -711,17 +720,23 @@ impl eframe::App for NexusApp {
                 ui.label(RichText::new(ka_text).color(ka_col).strong());
 
                 ui.separator();
-                let mic_lbl = if self.voice.is_running() {
-                    format!("Mic: {}", self.voice_status)
+                if !self.cfg.voice.enabled {
+                    if ui.button(RichText::new("Mic: Disabled").weak()).clicked() {
+                        self.tab = Tab::AiVoice;
+                    }
                 } else {
-                    "Mic: Off".to_string()
-                };
-                if ui.button(mic_lbl).clicked() {
-                    if self.voice.is_running() {
-                        self.voice.stop();
-                        self.voice_status = "Idle".to_string();
-                    } else if let Err(e) = self.voice.start(&self.cfg, false) {
-                        self.toast(e);
+                    let mic_lbl = if self.voice.is_running() {
+                        format!("Mic: {}", self.voice_status)
+                    } else {
+                        "Mic: Off".to_string()
+                    };
+                    if ui.button(mic_lbl).clicked() {
+                        if self.voice.is_running() {
+                            self.voice.stop();
+                            self.voice_status = "Idle".to_string();
+                        } else if let Err(e) = self.voice.start(&self.cfg, false) {
+                            self.toast(e);
+                        }
                     }
                 }
 
@@ -1814,11 +1829,91 @@ impl NexusApp {
 
         ui.add_space(6.0);
 
-        // Voice Activation Controls
+        // Voice Activation & Microphone Controls
         egui::Frame::none().fill(card_bg).rounding(10.0).inner_margin(10.0).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
+                let mut voice_on = self.cfg.voice.enabled;
+                if ui.checkbox(&mut voice_on, RichText::new("Enable Microphone & Voice Control").strong()).changed() {
+                    self.cfg.voice.enabled = voice_on;
+                    if !voice_on {
+                        self.voice.stop();
+                        self.voice_status = "Disabled".to_string();
+                    } else {
+                        self.voice_status = "Idle".to_string();
+                    }
+                    let _ = self.cfg.save();
+                }
+
+                ui.separator();
+                ui.label("Input Mic:");
+                let selected_label = if self.cfg.voice.input_device.trim().is_empty() {
+                    "Auto (First Real Mic)".to_string()
+                } else {
+                    self.audio_inputs
+                        .iter()
+                        .find(|(id, _)| id == &self.cfg.voice.input_device)
+                        .map(|(_, desc)| desc.clone())
+                        .unwrap_or_else(|| self.cfg.voice.input_device.clone())
+                };
+                let mut mic_changed = false;
+                egui::ComboBox::from_id_salt("voice_input_combo")
+                    .selected_text(selected_label)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_value(&mut self.cfg.voice.input_device, String::new(), "Auto (First Real Mic)")
+                            .clicked()
+                        {
+                            mic_changed = true;
+                        }
+                        for (id, desc) in &self.audio_inputs {
+                            if ui
+                                .selectable_value(&mut self.cfg.voice.input_device, id.clone(), desc)
+                                .clicked()
+                            {
+                                mic_changed = true;
+                            }
+                        }
+                    });
+                if mic_changed {
+                    let _ = self.cfg.save();
+                    if self.voice.is_running() {
+                        let wake = self.voice.mode_wake;
+                        if let Err(e) = self.voice.start(&self.cfg, wake) {
+                            self.toast(e);
+                        }
+                    }
+                }
+                if ui.button("Refresh Mics").clicked() {
+                    self.audio_inputs = list_audio_inputs();
+                }
+            });
+
+            if let Some((_, first_desc)) = self.audio_inputs.first() {
+                ui.label(
+                    RichText::new(format!(
+                        "Detected {} physical mic(s) — {}",
+                        self.audio_inputs.len(),
+                        first_desc
+                    ))
+                    .small()
+                    .color(Color32::from_rgb(74, 222, 128)),
+                );
+            } else {
+                ui.label(
+                    RichText::new("No physical microphone currently detected (plug in a USB/headset mic or switch Voice off).")
+                        .small()
+                        .color(Color32::from_rgb(251, 191, 36)),
+                );
+            }
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                let can_listen = self.cfg.voice.enabled;
                 if ui
-                    .button(RichText::new("Push-to-Talk (Speak)").strong().color(accent))
+                    .add_enabled(
+                        can_listen,
+                        egui::Button::new(RichText::new("Push-to-Talk (Speak)").strong().color(accent)),
+                    )
                     .clicked()
                 {
                     if let Err(e) = self.voice.start(&self.cfg, false) {
@@ -1830,7 +1925,7 @@ impl NexusApp {
                 } else {
                     format!("Hands-Free Wake ('{}')", self.cfg.voice.wake_word)
                 };
-                if ui.button(wake_lbl).clicked() {
+                if ui.add_enabled(can_listen, egui::Button::new(wake_lbl)).clicked() {
                     if self.voice.is_running() && self.voice.mode_wake {
                         self.voice.stop();
                         self.voice_status = "Idle".to_string();
@@ -2064,6 +2159,20 @@ impl NexusApp {
 
                     ui.label("Wake Word:");
                     ui.add(egui::TextEdit::singleline(&mut self.cfg.voice.wake_word).desired_width(180.0));
+                    ui.end_row();
+
+                    ui.label("Microphone / Voice:");
+                    if ui
+                        .checkbox(&mut self.cfg.voice.enabled, "Enable Microphone & Voice Control")
+                        .changed()
+                    {
+                        if !self.cfg.voice.enabled {
+                            self.voice.stop();
+                            self.voice_status = "Disabled".to_string();
+                        } else {
+                            self.voice_status = "Idle".to_string();
+                        }
+                    }
                     ui.end_row();
                 });
 

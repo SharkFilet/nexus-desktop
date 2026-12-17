@@ -25,6 +25,8 @@ while i < args.count {
     } else if args[i] == "--wake-word", i + 1 < args.count {
         wakeWord = args[i + 1].lowercased()
         i += 2
+    } else if args[i] == "--device", i + 1 < args.count {
+        i += 2
     } else {
         i += 1
     }

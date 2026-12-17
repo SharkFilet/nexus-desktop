@@ -58,6 +58,9 @@ impl VoiceController {
 
     pub fn start(&mut self, cfg: &AppConfig, wake_mode: bool) -> Result<(), String> {
         self.stop();
+        if !cfg.voice.enabled {
+            return Err("Microphone & Voice is switched off in settings.".to_string());
+        }
         if cfg.voice.helper_cmd.is_empty() {
             return Err("No voice helper_cmd configured in config.json".to_string());
         }
@@ -72,6 +75,9 @@ impl VoiceController {
             "--wake-word",
             cfg.voice.wake_word.trim(),
         ]);
+        if !cfg.voice.input_device.trim().is_empty() {
+            cmd.args(["--device", cfg.voice.input_device.trim()]);
+        }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -141,6 +147,61 @@ impl VoiceController {
 impl Drop for VoiceController {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+pub fn list_audio_inputs() -> Vec<(String, String)> {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(out) = Command::new("pactl").args(["list", "sources"]).output() else {
+            return vec![];
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut inputs = Vec::new();
+        for blk in text.split("Source #").skip(1) {
+            let mut name = String::new();
+            let mut desc = String::new();
+            for line in blk.lines() {
+                let s = line.trim();
+                if let Some(rest) = s.strip_prefix("Name:") {
+                    name = rest.trim().to_string();
+                } else if let Some(rest) = s.strip_prefix("Description:") {
+                    desc = rest.trim().to_string();
+                }
+            }
+            if !name.is_empty() && !name.ends_with(".monitor") {
+                let label = if desc.is_empty() { name.clone() } else { desc };
+                inputs.push((name, label));
+            }
+        }
+        return inputs;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(out) = Command::new("system_profiler")
+            .args(["SPAudioDataType"])
+            .output()
+        else {
+            return vec![];
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut inputs = Vec::new();
+        let mut current_dev = String::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if line.starts_with("        ") && !line.starts_with("          ") && trimmed.ends_with(':') {
+                current_dev = trimmed.trim_end_matches(':').to_string();
+            } else if trimmed.starts_with("Input Channels:") && !current_dev.is_empty() {
+                inputs.push((current_dev.clone(), current_dev.clone()));
+            }
+        }
+        return inputs;
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        vec![]
     }
 }
 

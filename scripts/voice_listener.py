@@ -31,6 +31,7 @@ def main() -> int:
     parser.add_argument("--wake-word", default="nexus", help="Wake word for continuous mode")
     parser.add_argument("--mode", choices=["wake", "once"], default="once")
     parser.add_argument("--input", choices=["pw-record", "arecord"], default="pw-record")
+    parser.add_argument("--device", default="", help="Optional PipeWire/ALSA input device name")
     parser.add_argument("--rate", type=int, default=16000)
     args = parser.parse_args()
 
@@ -50,9 +51,32 @@ def main() -> int:
     rec = KaldiRecognizer(model, args.rate)
     wake = args.wake_word.strip().lower()
 
+    target_device = args.device.strip()
     if args.input == "pw-record":
+        if not target_device:
+            try:
+                out = subprocess.check_output(
+                    ["pactl", "list", "short", "sources"],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                )
+                for line in out.splitlines():
+                    cols = line.split("\t")
+                    if len(cols) >= 2 and ".monitor" not in cols[1]:
+                        target_device = cols[1].strip()
+                        break
+            except Exception:
+                pass
+            if not target_device:
+                emit(
+                    "error",
+                    "No physical microphone detected. Connect a mic or switch Voice off in settings.",
+                )
+                return 1
         cmd = [
             "pw-record",
+            "--target",
+            target_device,
             "--rate", str(args.rate),
             "--channels", "1",
             "--format", "s16",
@@ -66,8 +90,10 @@ def main() -> int:
             "-r", str(args.rate),
             "-c", "1",
             "-t", "raw",
-            "-",
         ]
+        if target_device:
+            cmd.extend(["-D", target_device])
+        cmd.append("-")
 
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)

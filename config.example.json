@@ -32,6 +32,7 @@
   "voice": {
     "enabled": true,
     "wake_word": "nexus",
+    "input_device": "",
     "helper_cmd": [],
     "tts_cmd": []
   }
