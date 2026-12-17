@@ -54,6 +54,7 @@ pub struct NexusApp {
     tab: Tab,
     theme: ThemeMode,
     fullscreen: bool,
+    maximized: bool,
     now_playing_full: bool,
     status_toast: Option<(String, Instant)>,
 
@@ -157,6 +158,7 @@ impl NexusApp {
             tab: Tab::Hub,
             theme,
             fullscreen: start_fullscreen,
+            maximized: false,
             now_playing_full: false,
             status_toast: None,
             music,
@@ -630,6 +632,8 @@ impl eframe::App for NexusApp {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("NOW PLAYING").strong().size(18.0).color(accent));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        self.render_window_controls(ui, ctx);
+                        ui.separator();
                         if ui.button("Exit Full Screen (Esc)").clicked() {
                             self.now_playing_full = false;
                         }
@@ -741,6 +745,8 @@ impl eframe::App for NexusApp {
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.render_window_controls(ui, ctx);
+                    ui.separator();
                     let fs_label = if self.fullscreen { "Exit Fullscreen" } else { "Fullscreen" };
                     if ui.button(fs_label).clicked() {
                         self.fullscreen = !self.fullscreen;
@@ -975,6 +981,115 @@ impl eframe::App for NexusApp {
 }
 
 impl NexusApp {
+    fn reload_all(&mut self) {
+        self.music = load_music_catalog(&self.cfg);
+        self.rebuild_music_filter();
+        self.media_meta = load_media_meta(&self.cfg);
+        self.thumb_cache.clear();
+        self.thumb_order.clear();
+        self.media_dirty = true;
+        self.research = load_research_catalog(&self.cfg);
+        self.refresh_vault();
+        if !self.cfg.wiki_url.trim().is_empty() {
+            match discover_book(&self.cfg.wiki_url) {
+                Ok(b) => {
+                    self.wiki_book = Some(b);
+                    self.wiki_error = None;
+                }
+                Err(e) => self.wiki_error = Some(e),
+            }
+        }
+        self.audio_inputs = list_audio_inputs();
+        self.health = read_system_health(&self.cfg);
+        self.toast("Refreshed libraries, mics & status");
+    }
+
+    fn render_window_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let btn_size = Vec2::new(30.0, 26.0);
+        let radius = if self.theme == ThemeMode::TngLcars { 10.0 } else { 6.0 };
+
+        // Rightmost: Close
+        let (close_rect, close_resp) = ui.allocate_exact_size(btn_size, egui::Sense::click());
+        let close_bg = if close_resp.hovered() {
+            Color32::from_rgb(220, 53, 69)
+        } else {
+            Color32::from_rgb(150, 38, 48)
+        };
+        ui.painter().rect_filled(close_rect, radius, close_bg);
+        let cc = close_rect.center();
+        let d = 5.0_f32;
+        let close_stroke = egui::Stroke::new(2.0_f32, Color32::WHITE);
+        ui.painter().line_segment([cc + Vec2::new(-d, -d), cc + Vec2::new(d, d)], close_stroke);
+        ui.painter().line_segment([cc + Vec2::new(d, -d), cc + Vec2::new(-d, d)], close_stroke);
+        if close_resp.on_hover_text("Close").clicked() {
+            self.audio.stop();
+            self.voice.stop();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
+        // Maximize / Restore
+        let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(self.maximized));
+        let (max_rect, max_resp) = ui.allocate_exact_size(btn_size, egui::Sense::click());
+        let max_bg = if max_resp.hovered() {
+            self.theme.accent()
+        } else {
+            self.theme.card_bg()
+        };
+        ui.painter().rect_filled(max_rect, radius, max_bg);
+        let stroke_col = if max_resp.hovered() { Color32::BLACK } else { Color32::WHITE };
+        let max_stroke = egui::Stroke::new(1.8_f32, stroke_col);
+        let mc = max_rect.center();
+        let box_rect = egui::Rect::from_center_size(mc, Vec2::new(10.0, 9.0));
+        ui.painter().rect_stroke(box_rect, 1.0, max_stroke);
+        if is_max {
+            let back = box_rect.translate(Vec2::new(2.0, -2.0));
+            ui.painter().line_segment([back.left_top(), back.right_top()], max_stroke);
+            ui.painter().line_segment([back.right_top(), back.right_bottom()], max_stroke);
+        }
+        if max_resp.on_hover_text(if is_max { "Restore" } else { "Maximize" }).clicked() {
+            if self.fullscreen {
+                self.fullscreen = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                self.maximized = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            } else {
+                self.maximized = !is_max;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.maximized));
+            }
+        }
+
+        // Minimize
+        let (min_rect, min_resp) = ui.allocate_exact_size(btn_size, egui::Sense::click());
+        let min_bg = if min_resp.hovered() {
+            self.theme.accent()
+        } else {
+            self.theme.card_bg()
+        };
+        ui.painter().rect_filled(min_rect, radius, min_bg);
+        let min_col = if min_resp.hovered() { Color32::BLACK } else { Color32::WHITE };
+        let min_c = min_rect.center();
+        ui.painter().line_segment(
+            [min_c + Vec2::new(-5.0, 3.0), min_c + Vec2::new(5.0, 3.0)],
+            egui::Stroke::new(2.0_f32, min_col),
+        );
+        if min_resp.on_hover_text("Minimize").clicked() {
+            if self.fullscreen {
+                self.fullscreen = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+
+        // Refresh
+        if ui
+            .add_sized([64.0, 26.0], egui::Button::new("Refresh"))
+            .on_hover_text("Refresh libraries, photos, mics & status")
+            .clicked()
+        {
+            self.reload_all();
+        }
+    }
+
     fn draw_art_placeholder(ui: &mut egui::Ui, side: f32, accent: Color32, card_bg: Color32) {
         let (rect, _) = ui.allocate_exact_size(Vec2::new(side, side), egui::Sense::hover());
         ui.painter().rect_filled(rect, 18.0, card_bg);
