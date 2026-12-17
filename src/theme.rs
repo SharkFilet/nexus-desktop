@@ -1,5 +1,17 @@
 use egui::{Color32, Rounding, Stroke, Style, Visuals};
 
+pub const LCARS_VOID: Color32 = Color32::from_rgb(0, 0, 0);
+pub const LCARS_CARD: Color32 = Color32::from_rgb(11, 11, 18);
+pub const LCARS_ORANGE: Color32 = Color32::from_rgb(255, 153, 0);
+pub const LCARS_PEACH: Color32 = Color32::from_rgb(255, 153, 102);
+pub const LCARS_GOLD: Color32 = Color32::from_rgb(255, 204, 102);
+pub const LCARS_LAVENDER: Color32 = Color32::from_rgb(204, 153, 204);
+pub const LCARS_PERIWINKLE: Color32 = Color32::from_rgb(153, 153, 255);
+pub const LCARS_ICE: Color32 = Color32::from_rgb(153, 204, 255);
+pub const LCARS_RED: Color32 = Color32::from_rgb(204, 102, 102);
+pub const LCARS_CREAM: Color32 = Color32::from_rgb(255, 238, 221);
+pub const LCARS_MINT: Color32 = Color32::from_rgb(120, 220, 210);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeMode {
     Dark,
@@ -36,7 +48,7 @@ impl ThemeMode {
         match self {
             ThemeMode::Dark => Color32::from_rgb(56, 189, 248),
             ThemeMode::NightMirror => Color32::from_rgb(125, 160, 210),
-            ThemeMode::TngLcars => Color32::from_rgb(255, 153, 0),
+            ThemeMode::TngLcars => LCARS_ORANGE,
         }
     }
 
@@ -44,7 +56,7 @@ impl ThemeMode {
         match self {
             ThemeMode::Dark => Color32::from_rgb(34, 211, 238),
             ThemeMode::NightMirror => Color32::from_rgb(100, 120, 165),
-            ThemeMode::TngLcars => Color32::from_rgb(153, 153, 255),
+            ThemeMode::TngLcars => LCARS_GOLD,
         }
     }
 
@@ -52,7 +64,7 @@ impl ThemeMode {
         match self {
             ThemeMode::Dark => Color32::from_rgb(22, 28, 40),
             ThemeMode::NightMirror => Color32::from_rgb(14, 17, 24),
-            ThemeMode::TngLcars => Color32::from_rgb(18, 14, 26),
+            ThemeMode::TngLcars => LCARS_CARD,
         }
     }
 
@@ -79,16 +91,24 @@ impl ThemeMode {
                 visuals.selection.bg_fill = Color32::from_rgb(35, 52, 82);
             }
             ThemeMode::TngLcars => {
-                visuals.panel_fill = Color32::from_rgb(4, 4, 8);
-                visuals.window_fill = Color32::from_rgb(10, 8, 16);
-                visuals.extreme_bg_color = Color32::from_rgb(0, 0, 2);
-                visuals.widgets.inactive.bg_fill = Color32::from_rgb(34, 24, 42);
-                visuals.widgets.hovered.bg_fill = Color32::from_rgb(204, 102, 153);
-                visuals.widgets.active.bg_fill = Color32::from_rgb(255, 153, 0);
-                visuals.widgets.inactive.fg_stroke =
-                    Stroke::new(1.0_f32, Color32::from_rgb(255, 204, 153));
-                visuals.selection.bg_fill = Color32::from_rgb(255, 153, 0);
-                visuals.selection.stroke = Stroke::new(1.0_f32, Color32::BLACK);
+                visuals.panel_fill = LCARS_VOID;
+                visuals.window_fill = LCARS_VOID;
+                visuals.extreme_bg_color = LCARS_VOID;
+                visuals.faint_bg_color = LCARS_CARD;
+                visuals.override_text_color = Some(LCARS_CREAM);
+                visuals.widgets.noninteractive.bg_fill = LCARS_VOID;
+                visuals.widgets.noninteractive.bg_stroke =
+                    Stroke::new(1.0, Color32::from_rgb(110, 68, 12));
+                visuals.widgets.inactive.bg_fill = Color32::from_rgb(20, 18, 28);
+                visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, LCARS_ORANGE);
+                visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, LCARS_GOLD);
+                visuals.widgets.hovered.bg_fill = LCARS_LAVENDER;
+                visuals.widgets.hovered.fg_stroke = Stroke::new(1.5, Color32::BLACK);
+                visuals.widgets.active.bg_fill = LCARS_ORANGE;
+                visuals.widgets.active.fg_stroke = Stroke::new(1.5, Color32::BLACK);
+                visuals.selection.bg_fill = LCARS_ORANGE;
+                visuals.selection.stroke = Stroke::new(1.0, Color32::BLACK);
+                visuals.slider_trailing_fill = true;
             }
         }
         let radius = if self == ThemeMode::TngLcars { 14.0 } else { 8.0 };

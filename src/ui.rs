@@ -1,26 +1,333 @@
 use crate::ai::{ask_ai_async, list_local_models, AiReply, ChatMessage};
 use crate::audio::AudioPlayer;
-use crate::config::{AiProvider, AppConfig};
+use crate::config::{AiProvider, AppConfig, LauncherApp, PathRewrite};
 use crate::data::{
-    find_cover_in_track_dir, format_bytes, format_duration, format_ym_heading, launch_app,
-    list_vault_dir, load_media_meta, load_music_catalog, load_research_catalog,
+    cached_db_path, find_cover_in_track_dir, format_bytes, format_duration, format_ym_heading,
+    launch_app, list_vault_dir, load_media_meta, load_music_catalog, load_research_catalog,
     open_with_system, query_media_assets, query_media_timeline, read_system_health,
     read_text_preview, search_research_passages, set_keepawake_force, sync_remote_dbs_async,
     toggle_touchscreen, MediaAsset, MediaCatalog, MusicCatalog, ResearchCatalog, ResearchPassage,
     SystemHealth, TimelineMonth, VaultEntry,
 };
-use crate::theme::ThemeMode;
+use crate::theme::{
+    ThemeMode, LCARS_CARD, LCARS_CREAM, LCARS_GOLD, LCARS_ICE, LCARS_LAVENDER, LCARS_MINT,
+    LCARS_ORANGE, LCARS_PEACH, LCARS_PERIWINKLE, LCARS_RED, LCARS_VOID,
+};
 use crate::voice::{
     list_audio_inputs, parse_voice_command, speak_text, VoiceAction, VoiceController, VoiceEvent,
 };
 use crate::wiki::{discover_book, fetch_article, search_wiki, WikiArticle, WikiHit};
-use egui::{Color32, ColorImage, Key, RichText, TextureHandle, TextureOptions, Vec2};
+use egui::{
+    Align2, Color32, ColorImage, FontId, Key, Margin, Pos2, Rect, RichText, Rounding, Sense,
+    Stroke, TextureHandle, TextureOptions, Vec2,
+};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+fn brighten_color(c: Color32, delta: u8) -> Color32 {
+    Color32::from_rgb(
+        c.r().saturating_add(delta),
+        c.g().saturating_add(delta),
+        c.b().saturating_add(delta),
+    )
+}
+
+fn lcars_stardate() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(1_700_000_000.0);
+    let sd = 41000.0 + ((secs - 1_577_836_800.0) / 86400.0) * 2.7397;
+    format!("SD {:.1} · LCARS 47-NEXUS", sd)
+}
+
+fn lcars_pill_btn(
+    ui: &mut egui::Ui,
+    label: &str,
+    fill: Color32,
+    text_col: Color32,
+    border: Option<Color32>,
+    height: f32,
+    font_size: f32,
+) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        FontId::proportional(font_size),
+        text_col,
+    );
+    let width = (galley.size().x + 24.0).max(58.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let bg = if resp.hovered() && fill != Color32::BLACK {
+        brighten_color(fill, 24)
+    } else if resp.hovered() {
+        Color32::from_rgb(24, 24, 38)
+    } else {
+        fill
+    };
+    let rounding = Rounding::same(height * 0.5);
+    ui.painter().rect_filled(rect, rounding, bg);
+    if let Some(bcol) = border {
+        ui.painter()
+            .rect_stroke(rect.shrink(0.75), rounding, Stroke::new(1.5, bcol));
+    }
+    ui.painter().galley(
+        rect.center() - galley.size() * 0.5,
+        galley,
+        text_col,
+    );
+    resp
+}
+
+fn lcars_segmented_bar(ui: &mut egui::Ui) {
+    let w = ui.available_width().max(60.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 7.0), Sense::hover());
+    let segments = [
+        (0.10_f32, LCARS_ORANGE),
+        (0.13_f32, LCARS_PEACH),
+        (0.14_f32, LCARS_LAVENDER),
+        (0.17_f32, LCARS_PERIWINKLE),
+        (0.38_f32, LCARS_GOLD),
+        (0.08_f32, LCARS_ICE),
+    ];
+    let gap = 4.0_f32;
+    let usable = (rect.width() - gap * (segments.len() as f32 - 1.0)).max(10.0);
+    let mut x = rect.left();
+    for (idx, (frac, col)) in segments.iter().enumerate() {
+        let seg_w = if idx + 1 == segments.len() {
+            (rect.right() - x).max(4.0)
+        } else {
+            (usable * *frac).max(4.0)
+        };
+        let seg = Rect::from_min_max(Pos2::new(x, rect.top()), Pos2::new(x + seg_w, rect.bottom()));
+        ui.painter().rect_filled(seg, Rounding::same(1.0), *col);
+        x += seg_w + gap;
+    }
+}
+
+fn lcars_section_cap(ui: &mut egui::Ui, title: &str, width: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 25.0), Sense::hover());
+    let rounding = Rounding {
+        nw: 0.0,
+        sw: 0.0,
+        ne: 12.5,
+        se: 0.0,
+    };
+    ui.painter().rect_filled(rect, rounding, LCARS_ORANGE);
+    ui.painter().text(
+        Pos2::new(rect.right() - 14.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        title,
+        FontId::proportional(12.5),
+        Color32::BLACK,
+    );
+}
+
+fn lcars_nav_block(
+    ui: &mut egui::Ui,
+    code: &str,
+    label: &str,
+    color: Color32,
+    selected: bool,
+    width: f32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 37.0), Sense::click());
+    let rounding = Rounding {
+        nw: 0.0,
+        sw: 0.0,
+        ne: 18.5,
+        se: 18.5,
+    };
+    let fill = if resp.hovered() {
+        brighten_color(color, 26)
+    } else {
+        color
+    };
+    ui.painter().rect_filled(rect, rounding, fill);
+    if selected {
+        let bar = Rect::from_min_max(rect.left_top(), Pos2::new(rect.left() + 6.0, rect.bottom()));
+        ui.painter().rect_filled(bar, Rounding::ZERO, LCARS_CREAM);
+        ui.painter()
+            .rect_stroke(rect.shrink(0.75), rounding, Stroke::new(1.5, LCARS_CREAM));
+    }
+    ui.painter().text(
+        Pos2::new(rect.left() + 12.0, rect.bottom() - 5.0),
+        Align2::LEFT_BOTTOM,
+        code,
+        FontId::proportional(10.5),
+        Color32::BLACK,
+    );
+    ui.painter().text(
+        Pos2::new(rect.right() - 16.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        label,
+        FontId::proportional(13.0),
+        Color32::BLACK,
+    );
+    resp
+}
+
+fn draw_orange_rule(ui: &mut egui::Ui) {
+    let w = ui.available_width().max(20.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 2.0), Sense::hover());
+    ui.painter().rect_filled(rect, Rounding::ZERO, LCARS_ORANGE);
+}
+
+#[derive(Debug, Clone, Copy)]
+enum TransportGlyph {
+    Shuffle,
+    Prev,
+    Play,
+    Pause,
+    Next,
+    Stop,
+    Expand,
+}
+
+fn lcars_circle_transport(
+    ui: &mut egui::Ui,
+    glyph: TransportGlyph,
+    filled: bool,
+    active: bool,
+    diameter: f32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::click());
+    let c = rect.center();
+    let r = diameter * 0.5;
+    let use_filled = filled || active || resp.hovered();
+    let bg = if use_filled {
+        if resp.hovered() {
+            brighten_color(LCARS_ORANGE, 22)
+        } else {
+            LCARS_ORANGE
+        }
+    } else {
+        LCARS_VOID
+    };
+    let rounding = if matches!(glyph, TransportGlyph::Expand) {
+        Rounding::same(6.0)
+    } else {
+        Rounding::same(r)
+    };
+    ui.painter().rect_filled(rect, rounding, bg);
+    if !use_filled {
+        ui.painter()
+            .rect_stroke(rect.shrink(0.75), rounding, Stroke::new(1.5, LCARS_PEACH));
+    }
+    let fg = if use_filled { Color32::BLACK } else { LCARS_GOLD };
+    let st = Stroke::new(1.7, fg);
+    match glyph {
+        TransportGlyph::Play => {
+            let s = r * 0.42;
+            ui.painter().add(egui::Shape::convex_polygon(
+                vec![
+                    c + Vec2::new(-s * 0.65, -s),
+                    c + Vec2::new(s * 0.95, 0.0),
+                    c + Vec2::new(-s * 0.65, s),
+                ],
+                fg,
+                Stroke::NONE,
+            ));
+        }
+        TransportGlyph::Pause => {
+            let w = r * 0.22;
+            let h = r * 0.46;
+            ui.painter().rect_filled(
+                Rect::from_center_size(c + Vec2::new(-w * 1.1, 0.0), Vec2::new(w, h * 2.0)),
+                Rounding::same(1.0),
+                fg,
+            );
+            ui.painter().rect_filled(
+                Rect::from_center_size(c + Vec2::new(w * 1.1, 0.0), Vec2::new(w, h * 2.0)),
+                Rounding::same(1.0),
+                fg,
+            );
+        }
+        TransportGlyph::Prev => {
+            let s = r * 0.36;
+            ui.painter().line_segment([c + Vec2::new(-s, -s), c + Vec2::new(-s, s)], st);
+            ui.painter().add(egui::Shape::convex_polygon(
+                vec![
+                    c + Vec2::new(-s * 0.65, 0.0),
+                    c + Vec2::new(s * 0.85, -s),
+                    c + Vec2::new(s * 0.85, s),
+                ],
+                fg,
+                Stroke::NONE,
+            ));
+        }
+        TransportGlyph::Next => {
+            let s = r * 0.36;
+            ui.painter().line_segment([c + Vec2::new(s, -s), c + Vec2::new(s, s)], st);
+            ui.painter().add(egui::Shape::convex_polygon(
+                vec![
+                    c + Vec2::new(-s * 0.85, -s),
+                    c + Vec2::new(s * 0.65, 0.0),
+                    c + Vec2::new(-s * 0.85, s),
+                ],
+                fg,
+                Stroke::NONE,
+            ));
+        }
+        TransportGlyph::Stop => {
+            let s = r * 0.68;
+            ui.painter()
+                .rect_filled(Rect::from_center_size(c, Vec2::splat(s)), Rounding::same(1.5), fg);
+        }
+        TransportGlyph::Shuffle => {
+            let s = r * 0.42;
+            ui.painter().line_segment(
+                [c + Vec2::new(-s, s * 0.55), c + Vec2::new(s, -s * 0.55)],
+                st,
+            );
+            ui.painter().line_segment(
+                [c + Vec2::new(-s, -s * 0.55), c + Vec2::new(s, s * 0.55)],
+                st,
+            );
+        }
+        TransportGlyph::Expand => {
+            let s = r * 0.38;
+            ui.painter()
+                .rect_stroke(Rect::from_center_size(c, Vec2::splat(s * 1.9)), Rounding::same(1.5), st);
+        }
+    }
+    resp
+}
+
+fn split_cmd_args(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in input.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsSubTab {
+    General,
+    ServerPaths,
+    AiVoice,
+    AppsServices,
+    ServerGuide,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -123,10 +430,24 @@ pub struct NexusApp {
     voice_last_heard: String,
     audio_inputs: Vec<(String, String)>,
 
-    // System
+    // System & Settings
     health: SystemHealth,
     last_health_poll: Instant,
     db_sync_done: Arc<AtomicBool>,
+    settings_tab: SettingsSubTab,
+    new_rw_from: String,
+    new_rw_to: String,
+    new_app_name: String,
+    new_app_cat: String,
+    new_app_desc: String,
+    new_app_cmd: String,
+    new_svc_name: String,
+    voice_helper_str: String,
+    voice_tts_str: String,
+    guide_host: String,
+    guide_user: String,
+    guide_vault: String,
+    conn_test_results: Vec<(String, bool, String)>,
 }
 
 impl NexusApp {
@@ -156,6 +477,8 @@ impl NexusApp {
         };
 
         let voice_enabled = cfg.voice.enabled;
+        let voice_helper_str = cfg.voice.helper_cmd.join(" ");
+        let voice_tts_str = cfg.voice.tts_cmd.join(" ");
         let mut app = Self {
             cfg,
             tab: Tab::Hub,
@@ -222,6 +545,20 @@ impl NexusApp {
             health,
             last_health_poll: Instant::now(),
             db_sync_done: Arc::new(AtomicBool::new(false)),
+            settings_tab: SettingsSubTab::General,
+            new_rw_from: String::new(),
+            new_rw_to: String::new(),
+            new_app_name: String::new(),
+            new_app_cat: "Creator & Studio".to_string(),
+            new_app_desc: String::new(),
+            new_app_cmd: String::new(),
+            new_svc_name: String::new(),
+            voice_helper_str,
+            voice_tts_str,
+            guide_host: "my-server".to_string(),
+            guide_user: "myuser".to_string(),
+            guide_vault: "/home/myuser/Vault".to_string(),
+            conn_test_results: Vec::new(),
         };
         app.rebuild_music_filter();
         app.refresh_media_query();
@@ -629,6 +966,7 @@ impl eframe::App for NexusApp {
         let accent = self.theme.accent();
         let secondary = self.theme.secondary();
         let card_bg = self.theme.card_bg();
+        let is_lcars = self.theme == ThemeMode::TngLcars;
 
         // Full-Screen Now Playing Mode (centered large album artwork + transport)
         if self.now_playing_full {
@@ -643,25 +981,75 @@ impl eframe::App for NexusApp {
                     }
                 }
             }
-            egui::CentralPanel::default().show(ctx, |ui| {
+            let fs_frame = egui::Frame::central_panel(&ctx.style())
+                .fill(if is_lcars { LCARS_VOID } else { ctx.style().visuals.panel_fill });
+            egui::CentralPanel::default().frame(fs_frame).show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("NOW PLAYING").strong().size(18.0).color(accent));
+                    if is_lcars {
+                        let _ = lcars_pill_btn(
+                            ui,
+                            "NOW PLAYING · BIG PICTURE",
+                            LCARS_ORANGE,
+                            Color32::BLACK,
+                            None,
+                            28.0,
+                            13.0,
+                        );
+                    } else {
+                        ui.label(RichText::new("NOW PLAYING").strong().size(18.0).color(accent));
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         self.render_window_controls(ui, ctx);
-                        ui.separator();
-                        if ui.button("Exit Full Screen (Esc)").clicked() {
-                            self.now_playing_full = false;
+                        if is_lcars {
+                            if lcars_pill_btn(
+                                ui,
+                                "EXIT FULL SCREEN",
+                                LCARS_PEACH,
+                                Color32::BLACK,
+                                None,
+                                26.0,
+                                11.5,
+                            )
+                            .clicked()
+                            {
+                                self.now_playing_full = false;
+                            }
+                        } else {
+                            ui.separator();
+                            if ui.button("Exit Full Screen (Esc)").clicked() {
+                                self.now_playing_full = false;
+                            }
                         }
                     });
                 });
-                ui.separator();
+                if is_lcars {
+                    ui.add_space(4.0);
+                    lcars_segmented_bar(ui);
+                } else {
+                    ui.separator();
+                }
                 let avail = ui.available_size();
-                let art_side = (avail.y * 0.56).min(avail.x * 0.72).clamp(220.0, 560.0);
+                let art_side = if is_lcars {
+                    (avail.y * 0.60).min(avail.x * 0.78).clamp(240.0, 640.0)
+                } else {
+                    (avail.y * 0.56).min(avail.x * 0.72).clamp(220.0, 560.0)
+                };
                 ui.vertical_centered(|ui| {
                     ui.add_space((avail.y - art_side - 180.0).max(8.0) * 0.35);
                     if let Some((p, tex)) = &self.cover_tex {
                         if Some(p) == snap.cover_path.as_ref() {
-                            ui.image((tex.id(), Vec2::new(art_side, art_side)));
+                            if is_lcars {
+                                egui::Frame::none()
+                                    .fill(LCARS_VOID)
+                                    .stroke(Stroke::new(2.0, LCARS_ORANGE))
+                                    .rounding(Rounding::same(14.0))
+                                    .inner_margin(4.0)
+                                    .show(ui, |ui| {
+                                        ui.image((tex.id(), Vec2::new(art_side, art_side)));
+                                    });
+                            } else {
+                                ui.image((tex.id(), Vec2::new(art_side, art_side)));
+                            }
                         } else {
                             Self::draw_art_placeholder(ui, art_side, accent, card_bg);
                         }
@@ -670,16 +1058,25 @@ impl eframe::App for NexusApp {
                     }
                     ui.add_space(14.0);
                     let title = if snap.title.is_empty() { "No Track Playing" } else { &snap.title };
-                    ui.label(RichText::new(title).strong().size(28.0).color(accent));
+                    ui.label(
+                        RichText::new(title)
+                            .strong()
+                            .size(28.0)
+                            .color(if is_lcars { LCARS_GOLD } else { accent }),
+                    );
                     if !snap.artist.is_empty() || !snap.album.is_empty() {
-                        ui.label(RichText::new(format!("{}  ·  {}", snap.artist, snap.album)).size(17.0));
+                        ui.label(
+                            RichText::new(format!("{}  ·  {}", snap.artist, snap.album))
+                                .size(17.0)
+                                .color(if is_lcars { LCARS_LAVENDER } else { LCARS_CREAM }),
+                        );
                     }
                     ui.add_space(10.0);
                     let dur = snap.duration_sec.max(1.0) as f32;
                     let mut pos = self.seek_drag.unwrap_or(snap.elapsed_sec as f32).clamp(0.0, dur);
                     ui.horizontal(|ui| {
-                        ui.add_space((ui.available_width() - 440.0).max(0.0) * 0.5);
-                        ui.label(format_duration(pos as f64));
+                        ui.add_space((ui.available_width() - 460.0).max(0.0) * 0.5);
+                        ui.label(RichText::new(format_duration(pos as f64)).color(secondary));
                         let resp = ui.add_sized([340.0, 22.0], egui::Slider::new(&mut pos, 0.0..=dur).show_value(false));
                         if resp.dragged() {
                             self.seek_drag = Some(pos);
@@ -689,222 +1086,729 @@ impl eframe::App for NexusApp {
                         } else if resp.clicked() {
                             self.audio.seek(pos as f64);
                         }
-                        ui.label(format_duration(snap.duration_sec));
+                        ui.label(RichText::new(format_duration(snap.duration_sec)).color(secondary));
                     });
                     ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space((ui.available_width() - 320.0).max(0.0) * 0.5);
-                        if ui.button("Prev").clicked() {
-                            self.play_prev();
-                        }
-                        let play_lbl = if snap.playing && !snap.paused { "Pause" } else { "Play" };
-                        if ui.button(RichText::new(play_lbl).strong().size(18.0).color(accent)).clicked() {
-                            if snap.track_id.is_empty() {
-                                self.play_track_at_filtered(0);
-                            } else {
-                                self.audio.toggle_pause();
+                    if is_lcars {
+                        ui.horizontal(|ui| {
+                            ui.add_space((ui.available_width() - 250.0).max(0.0) * 0.5);
+                            if lcars_circle_transport(ui, TransportGlyph::Shuffle, false, self.shuffle, 34.0).clicked() {
+                                self.shuffle = !self.shuffle;
                             }
-                        }
-                        if ui.button("Stop").clicked() {
-                            self.audio.stop();
-                        }
-                        if ui.button("Next").clicked() {
-                            self.play_next();
-                        }
-                        if ui.selectable_label(self.shuffle, "Shuffle").clicked() {
-                            self.shuffle = !self.shuffle;
-                        }
-                    });
+                            if lcars_circle_transport(ui, TransportGlyph::Prev, false, false, 34.0).clicked() {
+                                self.play_prev();
+                            }
+                            let pg = if snap.playing && !snap.paused {
+                                TransportGlyph::Pause
+                            } else {
+                                TransportGlyph::Play
+                            };
+                            if lcars_circle_transport(ui, pg, true, false, 44.0).clicked() {
+                                if snap.track_id.is_empty() {
+                                    self.play_track_at_filtered(0);
+                                } else {
+                                    self.audio.toggle_pause();
+                                }
+                            }
+                            if lcars_circle_transport(ui, TransportGlyph::Next, false, false, 34.0).clicked() {
+                                self.play_next();
+                            }
+                            if lcars_circle_transport(ui, TransportGlyph::Stop, false, false, 34.0).clicked() {
+                                self.audio.stop();
+                            }
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.add_space((ui.available_width() - 320.0).max(0.0) * 0.5);
+                            if ui.button("Prev").clicked() {
+                                self.play_prev();
+                            }
+                            let play_lbl = if snap.playing && !snap.paused { "Pause" } else { "Play" };
+                            if ui.button(RichText::new(play_lbl).strong().size(18.0).color(accent)).clicked() {
+                                if snap.track_id.is_empty() {
+                                    self.play_track_at_filtered(0);
+                                } else {
+                                    self.audio.toggle_pause();
+                                }
+                            }
+                            if ui.button("Stop").clicked() {
+                                self.audio.stop();
+                            }
+                            if ui.button("Next").clicked() {
+                                self.play_next();
+                            }
+                            if ui.selectable_label(self.shuffle, "Shuffle").clicked() {
+                                self.shuffle = !self.shuffle;
+                            }
+                        });
+                    }
                 });
             });
             return;
         }
 
         // Top Bar
-        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(format!("{} · OFFLINE NATIVE", self.cfg.app_title.to_uppercase()))
-                        .strong()
-                        .size(16.0)
-                        .color(accent),
-                );
-                ui.separator();
-                let ka = &self.health.keepawake;
-                let (ka_text, ka_col) = if ka.inhibited {
-                    ("AWAKE", Color32::from_rgb(74, 222, 128))
-                } else {
-                    ("Power Saver Ready", Color32::from_rgb(148, 163, 184))
-                };
-                ui.label(RichText::new(ka_text).color(ka_col).strong());
-
-                ui.separator();
-                if !self.cfg.voice.enabled {
-                    if ui.button(RichText::new("Mic: Disabled").weak()).clicked() {
-                        self.tab = Tab::AiVoice;
-                    }
-                } else {
-                    let mic_lbl = if self.voice.is_running() {
-                        format!("Mic: {}", self.voice_status)
-                    } else {
-                        "Mic: Off".to_string()
+        let top_frame = if is_lcars {
+            egui::Frame::none()
+                .fill(LCARS_VOID)
+                .inner_margin(Margin { left: 8.0, right: 8.0, top: 6.0, bottom: 4.0 })
+        } else {
+            egui::Frame::side_top_panel(&ctx.style())
+        };
+        egui::TopBottomPanel::top("top_bar").frame(top_frame).show(ctx, |ui| {
+            if is_lcars {
+                ui.horizontal(|ui| {
+                    // LCARS Brand Pill Capsule
+                    let (brand_rect, brand_resp) =
+                        ui.allocate_exact_size(Vec2::new(252.0, 40.0), Sense::click());
+                    let brand_rounding = Rounding {
+                        nw: 20.0,
+                        sw: 20.0,
+                        ne: 6.0,
+                        se: 6.0,
                     };
-                    if ui.button(mic_lbl).clicked() {
-                        if self.voice.is_running() {
-                            self.voice.stop();
-                            self.voice_status = "Idle".to_string();
-                        } else if let Err(e) = self.voice.start(&self.cfg, false) {
-                            self.toast(e);
-                        }
+                    let brand_col = if brand_resp.hovered() {
+                        brighten_color(LCARS_ORANGE, 18)
+                    } else {
+                        LCARS_ORANGE
+                    };
+                    ui.painter().rect_filled(brand_rect, brand_rounding, brand_col);
+                    // 3-node network glyph inside brand capsule
+                    let nc = Pos2::new(brand_rect.left() + 24.0, brand_rect.center().y);
+                    let n1 = nc + Vec2::new(-7.0, 0.0);
+                    let n2 = nc + Vec2::new(6.0, -7.0);
+                    let n3 = nc + Vec2::new(6.0, 7.0);
+                    let nst = Stroke::new(2.0, Color32::BLACK);
+                    ui.painter().line_segment([n1, n2], nst);
+                    ui.painter().line_segment([n1, n3], nst);
+                    ui.painter().circle_stroke(n1, 3.5, nst);
+                    ui.painter().circle_stroke(n2, 3.5, nst);
+                    ui.painter().circle_stroke(n3, 3.5, nst);
+                    ui.painter().text(
+                        Pos2::new(brand_rect.left() + 44.0, brand_rect.top() + 8.0),
+                        Align2::LEFT_TOP,
+                        self.cfg.app_title.to_uppercase(),
+                        FontId::proportional(14.5),
+                        Color32::BLACK,
+                    );
+                    ui.painter().text(
+                        Pos2::new(brand_rect.left() + 44.0, brand_rect.bottom() - 7.0),
+                        Align2::LEFT_BOTTOM,
+                        "OFFLINE NATIVE DESKTOP · v0.2",
+                        FontId::proportional(9.5),
+                        Color32::BLACK,
+                    );
+                    if brand_resp.clicked() {
+                        self.tab = Tab::Hub;
                     }
-                }
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    self.render_window_controls(ui, ctx);
-                    ui.separator();
-                    let fs_label = if self.fullscreen { "Exit Fullscreen" } else { "Fullscreen" };
-                    if ui.button(fs_label).clicked() {
-                        self.fullscreen = !self.fullscreen;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
-                    }
-                    for mode in [ThemeMode::Dark, ThemeMode::NightMirror, ThemeMode::TngLcars] {
-                        let sel = self.theme == mode;
-                        if ui.selectable_label(sel, mode.label()).clicked() {
-                            self.theme = mode;
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(self.tab.label().to_uppercase())
+                            .strong()
+                            .size(16.0)
+                            .color(LCARS_GOLD),
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        self.render_window_controls(ui, ctx);
+
+                        if lcars_pill_btn(
+                            ui,
+                            "LCARS ON",
+                            LCARS_ORANGE,
+                            Color32::BLACK,
+                            Some(LCARS_GOLD),
+                            28.0,
+                            11.5,
+                        )
+                        .on_hover_text("Switch back to standard Dark theme")
+                        .clicked()
+                        {
+                            self.theme = ThemeMode::Dark;
                             self.theme.apply(ctx);
-                            self.cfg.theme = mode.key().to_string();
+                            self.cfg.theme = ThemeMode::Dark.key().to_string();
                             let _ = self.cfg.save();
                         }
-                    }
+
+                        let fs_lbl = if self.fullscreen { "EXIT BIG PIC" } else { "BIG PICTURE" };
+                        if lcars_pill_btn(
+                            ui,
+                            fs_lbl,
+                            LCARS_LAVENDER,
+                            Color32::BLACK,
+                            None,
+                            28.0,
+                            11.5,
+                        )
+                        .clicked()
+                        {
+                            self.fullscreen = !self.fullscreen;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+                        }
+
+                        if lcars_pill_btn(
+                            ui,
+                            "NIGHT MODE",
+                            LCARS_PEACH,
+                            Color32::BLACK,
+                            None,
+                            28.0,
+                            11.5,
+                        )
+                        .on_hover_text("Switch to Night-Mirror palette")
+                        .clicked()
+                        {
+                            self.theme = ThemeMode::NightMirror;
+                            self.theme.apply(ctx);
+                            self.cfg.theme = ThemeMode::NightMirror.key().to_string();
+                            let _ = self.cfg.save();
+                        }
+
+                        let (mic_lbl, mic_fill, mic_txt, mic_border) = if !self.cfg.voice.enabled {
+                            ("MIC OFF", LCARS_VOID, LCARS_GOLD, Some(LCARS_GOLD))
+                        } else if self.voice.is_running() {
+                            ("MIC ON", LCARS_GOLD, Color32::BLACK, None)
+                        } else {
+                            ("MIC STANDBY", LCARS_GOLD, Color32::BLACK, None)
+                        };
+                        if lcars_pill_btn(ui, mic_lbl, mic_fill, mic_txt, mic_border, 28.0, 11.5)
+                            .clicked()
+                        {
+                            if !self.cfg.voice.enabled {
+                                self.tab = Tab::AiVoice;
+                            } else if self.voice.is_running() {
+                                self.voice.stop();
+                                self.voice_status = "Idle".to_string();
+                            } else if let Err(e) = self.voice.start(&self.cfg, false) {
+                                self.toast(e);
+                            }
+                        }
+
+                        let sd_text = lcars_stardate();
+                        let _ = lcars_pill_btn(
+                            ui,
+                            &sd_text,
+                            LCARS_VOID,
+                            LCARS_ICE,
+                            Some(LCARS_PERIWINKLE),
+                            28.0,
+                            11.5,
+                        );
+                    });
                 });
-            });
+                ui.add_space(5.0);
+                lcars_segmented_bar(ui);
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("{} · OFFLINE NATIVE", self.cfg.app_title.to_uppercase()))
+                            .strong()
+                            .size(16.0)
+                            .color(accent),
+                    );
+                    ui.separator();
+                    let ka = &self.health.keepawake;
+                    let (ka_text, ka_col) = if ka.inhibited {
+                        ("AWAKE", Color32::from_rgb(74, 222, 128))
+                    } else {
+                        ("Power Saver Ready", Color32::from_rgb(148, 163, 184))
+                    };
+                    ui.label(RichText::new(ka_text).color(ka_col).strong());
+
+                    ui.separator();
+                    if !self.cfg.voice.enabled {
+                        if ui.button(RichText::new("Mic: Disabled").weak()).clicked() {
+                            self.tab = Tab::AiVoice;
+                        }
+                    } else {
+                        let mic_lbl = if self.voice.is_running() {
+                            format!("Mic: {}", self.voice_status)
+                        } else {
+                            "Mic: Off".to_string()
+                        };
+                        if ui.button(mic_lbl).clicked() {
+                            if self.voice.is_running() {
+                                self.voice.stop();
+                                self.voice_status = "Idle".to_string();
+                            } else if let Err(e) = self.voice.start(&self.cfg, false) {
+                                self.toast(e);
+                            }
+                        }
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        self.render_window_controls(ui, ctx);
+                        ui.separator();
+                        let fs_label = if self.fullscreen { "Exit Fullscreen" } else { "Fullscreen" };
+                        if ui.button(fs_label).clicked() {
+                            self.fullscreen = !self.fullscreen;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+                        }
+                        for mode in [ThemeMode::Dark, ThemeMode::NightMirror, ThemeMode::TngLcars] {
+                            let sel = self.theme == mode;
+                            if ui.selectable_label(sel, mode.label()).clicked() {
+                                self.theme = mode;
+                                self.theme.apply(ctx);
+                                self.cfg.theme = mode.key().to_string();
+                                let _ = self.cfg.save();
+                            }
+                        }
+                    });
+                });
+            }
         });
 
         // Bottom Audio Bar
-        egui::TopBottomPanel::bottom("audio_bar").show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if ui.button("Prev").clicked() {
-                    self.play_prev();
-                }
-                let play_lbl = if snap.playing && !snap.paused { "Pause" } else { "Play" };
-                if ui.button(RichText::new(play_lbl).strong().color(accent)).clicked() {
-                    if snap.track_id.is_empty() {
-                        self.play_track_at_filtered(0);
-                    } else if snap.finished_naturally {
-                        self.audio.seek(0.0);
-                    } else {
-                        self.audio.toggle_pause();
-                    }
-                }
-                if ui.button("Stop").clicked() {
-                    self.audio.stop();
-                }
-                if ui.button("Next").clicked() {
-                    self.play_next();
-                }
-                if ui.selectable_label(self.shuffle, "Shuffle").clicked() {
-                    self.shuffle = !self.shuffle;
-                }
-                if ui.button("Full Screen").clicked() {
-                    self.now_playing_full = true;
-                }
+        let bottom_frame = if is_lcars {
+            egui::Frame::none().fill(LCARS_VOID).inner_margin(Margin::ZERO)
+        } else {
+            egui::Frame::side_top_panel(&ctx.style())
+        };
+        egui::TopBottomPanel::bottom("audio_bar").frame(bottom_frame).show(ctx, |ui| {
+            if is_lcars {
+                draw_orange_rule(ui);
+                egui::Frame::none()
+                    .fill(LCARS_VOID)
+                    .inner_margin(Margin::symmetric(12.0, 8.0))
+                    .show(ui, |ui| {
+                        ui.columns(3, |cols| {
+                            // Left: mini art + track title
+                            cols[0].horizontal(|ui| {
+                                let (icon_rect, icon_resp) =
+                                    ui.allocate_exact_size(Vec2::splat(38.0), Sense::click());
+                                ui.painter().rect_filled(
+                                    icon_rect,
+                                    Rounding::same(8.0),
+                                    Color32::from_rgb(20, 26, 38),
+                                );
+                                ui.painter().text(
+                                    icon_rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    "♪",
+                                    FontId::proportional(18.0),
+                                    LCARS_ICE,
+                                );
+                                if icon_resp.clicked() {
+                                    self.now_playing_full = true;
+                                }
+                                ui.add_space(6.0);
+                                ui.vertical(|ui| {
+                                    if snap.title.is_empty() {
+                                        ui.label(
+                                            RichText::new("Nothing playing")
+                                                .strong()
+                                                .size(14.0)
+                                                .color(LCARS_CREAM),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!("{} tracks ready", self.music.tracks.len()))
+                                                .small()
+                                                .color(LCARS_GOLD),
+                                        );
+                                    } else {
+                                        ui.label(
+                                            RichText::new(&snap.title)
+                                                .strong()
+                                                .size(14.0)
+                                                .color(LCARS_CREAM),
+                                        );
+                                        ui.label(
+                                            RichText::new(&snap.artist)
+                                                .small()
+                                                .color(LCARS_GOLD),
+                                        );
+                                    }
+                                });
+                            });
 
-                ui.separator();
-                if snap.title.is_empty() {
-                    ui.label(RichText::new(format!("{} local tracks ready", self.music.tracks.len())).weak());
-                } else {
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(format!("{} — {}", snap.title, snap.artist)).strong());
-                        ui.horizontal(|ui| {
-                            let dur = snap.duration_sec.max(1.0) as f32;
-                            let mut pos = self.seek_drag.unwrap_or(snap.elapsed_sec as f32).clamp(0.0, dur);
-                            ui.label(format_duration(pos as f64));
-                            let slider = egui::Slider::new(&mut pos, 0.0..=dur).show_value(false);
-                            let resp = ui.add_sized([250.0, 18.0], slider);
-                            if resp.dragged() {
-                                self.seek_drag = Some(pos);
-                            } else if resp.drag_stopped() {
-                                self.seek_drag = None;
-                                self.audio.seek(pos as f64);
-                            } else if resp.clicked() {
-                                self.audio.seek(pos as f64);
-                            }
-                            ui.label(format_duration(snap.duration_sec));
+                            // Center: circular transport controls + seek bar
+                            cols[1].vertical_centered(|ui| {
+                                let row_w = 186.0_f32;
+                                ui.horizontal(|ui| {
+                                    ui.add_space(((ui.available_width() - row_w) * 0.5).max(0.0));
+                                    if lcars_circle_transport(
+                                        ui,
+                                        TransportGlyph::Shuffle,
+                                        false,
+                                        self.shuffle,
+                                        30.0,
+                                    )
+                                    .on_hover_text("Shuffle")
+                                    .clicked()
+                                    {
+                                        self.shuffle = !self.shuffle;
+                                    }
+                                    if lcars_circle_transport(
+                                        ui,
+                                        TransportGlyph::Prev,
+                                        false,
+                                        false,
+                                        30.0,
+                                    )
+                                    .on_hover_text("Previous")
+                                    .clicked()
+                                    {
+                                        self.play_prev();
+                                    }
+                                    let pg = if snap.playing && !snap.paused {
+                                        TransportGlyph::Pause
+                                    } else {
+                                        TransportGlyph::Play
+                                    };
+                                    if lcars_circle_transport(ui, pg, true, false, 38.0)
+                                        .on_hover_text("Play / Pause")
+                                        .clicked()
+                                    {
+                                        if snap.track_id.is_empty() {
+                                            self.play_track_at_filtered(0);
+                                        } else if snap.finished_naturally {
+                                            self.audio.seek(0.0);
+                                        } else {
+                                            self.audio.toggle_pause();
+                                        }
+                                    }
+                                    if lcars_circle_transport(
+                                        ui,
+                                        TransportGlyph::Next,
+                                        false,
+                                        false,
+                                        30.0,
+                                    )
+                                    .on_hover_text("Next")
+                                    .clicked()
+                                    {
+                                        self.play_next();
+                                    }
+                                    if lcars_circle_transport(
+                                        ui,
+                                        TransportGlyph::Stop,
+                                        false,
+                                        false,
+                                        30.0,
+                                    )
+                                    .on_hover_text("Stop")
+                                    .clicked()
+                                    {
+                                        self.audio.stop();
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    let slider_w = (ui.available_width() - 96.0).clamp(140.0, 360.0);
+                                    let total_w = slider_w + 84.0;
+                                    ui.add_space(((ui.available_width() - total_w) * 0.5).max(0.0));
+                                    let dur = snap.duration_sec.max(1.0) as f32;
+                                    let mut pos = self
+                                        .seek_drag
+                                        .unwrap_or(snap.elapsed_sec as f32)
+                                        .clamp(0.0, dur);
+                                    ui.label(
+                                        RichText::new(format_duration(pos as f64))
+                                            .small()
+                                            .color(LCARS_GOLD),
+                                    );
+                                    let slider = egui::Slider::new(&mut pos, 0.0..=dur).show_value(false);
+                                    let resp = ui.add_sized([slider_w, 16.0], slider);
+                                    if resp.dragged() {
+                                        self.seek_drag = Some(pos);
+                                    } else if resp.drag_stopped() {
+                                        self.seek_drag = None;
+                                        self.audio.seek(pos as f64);
+                                    } else if resp.clicked() {
+                                        self.audio.seek(pos as f64);
+                                    }
+                                    ui.label(
+                                        RichText::new(format_duration(snap.duration_sec))
+                                            .small()
+                                            .color(LCARS_GOLD),
+                                    );
+                                });
+                            });
+
+                            // Right: volume + expand to Now Playing
+                            cols[2].with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if lcars_circle_transport(
+                                    ui,
+                                    TransportGlyph::Expand,
+                                    false,
+                                    false,
+                                    28.0,
+                                )
+                                .on_hover_text("Full-Screen Now Playing")
+                                .clicked()
+                                {
+                                    self.now_playing_full = true;
+                                }
+                                let mut vol = (self.audio.volume() * 100.0).round() as i32;
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut vol, 0..=120)
+                                            .show_value(false),
+                                    )
+                                    .changed()
+                                {
+                                    self.audio.set_volume(vol as f32 / 100.0);
+                                }
+                                ui.label(RichText::new("VOL").small().color(LCARS_ORANGE));
+                                if let Some(err) = snap.error {
+                                    ui.label(RichText::new(err).color(LCARS_RED).small());
+                                }
+                            });
                         });
                     });
-                }
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let mut vol = (self.audio.volume() * 100.0).round() as i32;
-                    if ui
-                        .add(egui::Slider::new(&mut vol, 0..=120).suffix("%").text("Vol"))
-                        .changed()
-                    {
-                        self.audio.set_volume(vol as f32 / 100.0);
+                draw_orange_rule(ui);
+                egui::Frame::none()
+                    .fill(LCARS_VOID)
+                    .inner_margin(Margin::symmetric(10.0, 5.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for (lbl, target_tab) in [
+                                ("HUB", Tab::Hub),
+                                ("MUSIC", Tab::Music),
+                                ("PHOTOS", Tab::Media),
+                                ("VAULT", Tab::Vault),
+                                ("OFFLINE WIKI", Tab::Wiki),
+                                ("AI & VOICE", Tab::AiVoice),
+                            ] {
+                                let fill = if self.tab == target_tab {
+                                    LCARS_GOLD
+                                } else {
+                                    LCARS_PEACH
+                                };
+                                if lcars_pill_btn(
+                                    ui,
+                                    lbl,
+                                    fill,
+                                    Color32::BLACK,
+                                    None,
+                                    24.0,
+                                    10.5,
+                                )
+                                .clicked()
+                                {
+                                    self.tab = target_tab;
+                                }
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if lcars_pill_btn(
+                                    ui,
+                                    "QUICK SETTINGS",
+                                    LCARS_PERIWINKLE,
+                                    Color32::BLACK,
+                                    None,
+                                    24.0,
+                                    10.5,
+                                )
+                                .clicked()
+                                {
+                                    self.tab = Tab::System;
+                                }
+                                let ka_lbl = if self.health.keepawake.inhibited {
+                                    "AWAKE"
+                                } else {
+                                    "READY"
+                                };
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Layout: native-rust · Theme: {} · {}",
+                                        self.theme.key(),
+                                        ka_lbl
+                                    ))
+                                    .small()
+                                    .color(LCARS_MINT),
+                                );
+                            });
+                        });
+                    });
+            } else {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Prev").clicked() {
+                        self.play_prev();
                     }
-                    if let Some(err) = snap.error {
-                        ui.label(RichText::new(err).color(Color32::LIGHT_RED));
+                    let play_lbl = if snap.playing && !snap.paused { "Pause" } else { "Play" };
+                    if ui.button(RichText::new(play_lbl).strong().color(accent)).clicked() {
+                        if snap.track_id.is_empty() {
+                            self.play_track_at_filtered(0);
+                        } else if snap.finished_naturally {
+                            self.audio.seek(0.0);
+                        } else {
+                            self.audio.toggle_pause();
+                        }
                     }
+                    if ui.button("Stop").clicked() {
+                        self.audio.stop();
+                    }
+                    if ui.button("Next").clicked() {
+                        self.play_next();
+                    }
+                    if ui.selectable_label(self.shuffle, "Shuffle").clicked() {
+                        self.shuffle = !self.shuffle;
+                    }
+                    if ui.button("Full Screen").clicked() {
+                        self.now_playing_full = true;
+                    }
+
+                    ui.separator();
+                    if snap.title.is_empty() {
+                        ui.label(RichText::new(format!("{} local tracks ready", self.music.tracks.len())).weak());
+                    } else {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(format!("{} — {}", snap.title, snap.artist)).strong());
+                            ui.horizontal(|ui| {
+                                let dur = snap.duration_sec.max(1.0) as f32;
+                                let mut pos = self.seek_drag.unwrap_or(snap.elapsed_sec as f32).clamp(0.0, dur);
+                                ui.label(format_duration(pos as f64));
+                                let slider = egui::Slider::new(&mut pos, 0.0..=dur).show_value(false);
+                                let resp = ui.add_sized([250.0, 18.0], slider);
+                                if resp.dragged() {
+                                    self.seek_drag = Some(pos);
+                                } else if resp.drag_stopped() {
+                                    self.seek_drag = None;
+                                    self.audio.seek(pos as f64);
+                                } else if resp.clicked() {
+                                    self.audio.seek(pos as f64);
+                                }
+                                ui.label(format_duration(snap.duration_sec));
+                            });
+                        });
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mut vol = (self.audio.volume() * 100.0).round() as i32;
+                        if ui
+                            .add(egui::Slider::new(&mut vol, 0..=120).suffix("%").text("Vol"))
+                            .changed()
+                        {
+                            self.audio.set_volume(vol as f32 / 100.0);
+                        }
+                        if let Some(err) = snap.error {
+                            ui.label(RichText::new(err).color(Color32::LIGHT_RED));
+                        }
+                    });
                 });
-            });
-            ui.add_space(4.0);
+                ui.add_space(4.0);
+            }
         });
 
         // Left Navigation Rail
-        egui::SidePanel::left("nav_rail").min_width(172.0).max_width(204.0).show(ctx, |ui| {
-            ui.add_space(6.0);
-            for tab in [
-                Tab::Hub,
-                Tab::Music,
-                Tab::Media,
-                Tab::Vault,
-                Tab::Research,
-                Tab::Wiki,
-                Tab::AiVoice,
-                Tab::Apps,
-                Tab::System,
-            ] {
-                let selected = self.tab == tab;
-                let btn = egui::Button::new(
-                    RichText::new(tab.label())
-                        .size(14.5)
-                        .color(if selected { Color32::BLACK } else { Color32::WHITE }),
-                )
-                .fill(if selected { accent } else { card_bg })
-                .min_size(Vec2::new(158.0, 34.0));
-                if ui.add(btn).clicked() {
-                    self.tab = tab;
-                }
-            }
-            ui.add_space(10.0);
-            ui.separator();
-            ui.label(RichText::new("Quick Launch").color(secondary).strong());
-            for app in self.cfg.apps.iter().take(3).cloned().collect::<Vec<_>>() {
-                if ui.add_sized([158.0, 30.0], egui::Button::new(&app.name)).clicked() {
-                    match launch_app(&self.cfg, &app) {
-                        Ok(()) => self.toast(format!("Launched {}", app.name)),
-                        Err(e) => self.toast(e),
+        let nav_frame = if is_lcars {
+            egui::Frame::none()
+                .fill(LCARS_VOID)
+                .inner_margin(Margin { left: 0.0, right: 10.0, top: 6.0, bottom: 6.0 })
+        } else {
+            egui::Frame::side_top_panel(&ctx.style())
+        };
+        egui::SidePanel::left("nav_rail")
+            .frame(nav_frame)
+            .min_width(if is_lcars { 190.0 } else { 172.0 })
+            .max_width(204.0)
+            .show(ctx, |ui| {
+                if is_lcars {
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                        let rail_w = 180.0_f32;
+                        lcars_section_cap(ui, "LIBRARY", rail_w);
+                        ui.add_space(4.0);
+                        for (code, lbl, tab, col) in [
+                            ("01", "HUB", Tab::Hub, LCARS_ORANGE),
+                            ("02", "MUSIC", Tab::Music, LCARS_LAVENDER),
+                            ("03", "PHOTOS", Tab::Media, LCARS_PERIWINKLE),
+                            ("04", "VAULT", Tab::Vault, LCARS_GOLD),
+                            ("05", "RESEARCH", Tab::Research, LCARS_ICE),
+                            ("06", "OFFLINE WIKI", Tab::Wiki, LCARS_ORANGE),
+                            ("07", "AI & VOICE", Tab::AiVoice, LCARS_LAVENDER),
+                        ] {
+                            if lcars_nav_block(ui, code, lbl, col, self.tab == tab, rail_w).clicked() {
+                                self.tab = tab;
+                            }
+                            ui.add_space(3.0);
+                        }
+
+                        ui.add_space(6.0);
+                        lcars_section_cap(ui, "SYSTEM", rail_w);
+                        ui.add_space(4.0);
+                        for (code, lbl, tab, col) in [
+                            ("08", "STUDIO APPS", Tab::Apps, LCARS_PERIWINKLE),
+                            ("09", "SETTINGS", Tab::System, LCARS_PEACH),
+                        ] {
+                            if lcars_nav_block(ui, code, lbl, col, self.tab == tab, rail_w).clicked() {
+                                self.tab = tab;
+                            }
+                            ui.add_space(3.0);
+                        }
+
+                        if let Some((msg, ts)) = &self.status_toast {
+                            if ts.elapsed() < Duration::from_secs(6) {
+                                ui.add_space(8.0);
+                                egui::Frame::none()
+                                    .fill(LCARS_CARD)
+                                    .stroke(Stroke::new(1.5, LCARS_ORANGE))
+                                    .rounding(8.0)
+                                    .inner_margin(8.0)
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new(msg).color(LCARS_GOLD).small());
+                                    });
+                            }
+                        }
+                    });
+                } else {
+                    ui.add_space(6.0);
+                    for tab in [
+                        Tab::Hub,
+                        Tab::Music,
+                        Tab::Media,
+                        Tab::Vault,
+                        Tab::Research,
+                        Tab::Wiki,
+                        Tab::AiVoice,
+                        Tab::Apps,
+                        Tab::System,
+                    ] {
+                        let selected = self.tab == tab;
+                        let btn = egui::Button::new(
+                            RichText::new(tab.label())
+                                .size(14.5)
+                                .color(if selected { Color32::BLACK } else { Color32::WHITE }),
+                        )
+                        .fill(if selected { accent } else { card_bg })
+                        .min_size(Vec2::new(158.0, 34.0));
+                        if ui.add(btn).clicked() {
+                            self.tab = tab;
+                        }
+                    }
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.label(RichText::new("Quick Launch").color(secondary).strong());
+                    for app in self.cfg.apps.iter().take(3).cloned().collect::<Vec<_>>() {
+                        if ui.add_sized([158.0, 30.0], egui::Button::new(&app.name)).clicked() {
+                            match launch_app(&self.cfg, &app) {
+                                Ok(()) => self.toast(format!("Launched {}", app.name)),
+                                Err(e) => self.toast(e),
+                            }
+                        }
+                    }
+
+                    if let Some((msg, ts)) = &self.status_toast {
+                        if ts.elapsed() < Duration::from_secs(6) {
+                            ui.add_space(10.0);
+                            egui::Frame::none()
+                                .fill(card_bg)
+                                .rounding(6.0)
+                                .inner_margin(8.0)
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(msg).color(accent).small());
+                                });
+                        }
                     }
                 }
-            }
-
-            if let Some((msg, ts)) = &self.status_toast {
-                if ts.elapsed() < Duration::from_secs(6) {
-                    ui.add_space(10.0);
-                    egui::Frame::none()
-                        .fill(card_bg)
-                        .rounding(6.0)
-                        .inner_margin(8.0)
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(msg).color(accent).small());
-                        });
-                }
-            }
-        });
+            });
 
         // Main Content
-        egui::CentralPanel::default().show(ctx, |ui| {
+        let central_frame = egui::Frame::central_panel(&ctx.style())
+            .fill(if is_lcars { LCARS_VOID } else { ctx.style().visuals.panel_fill });
+        egui::CentralPanel::default().frame(central_frame).show(ctx, |ui| {
             match self.tab {
                 Tab::Hub => self.render_hub(ui),
                 Tab::Music => self.render_music(ui),
@@ -914,7 +1818,7 @@ impl eframe::App for NexusApp {
                 Tab::Wiki => self.render_wiki(ui),
                 Tab::AiVoice => self.render_ai_voice(ui),
                 Tab::Apps => self.render_apps(ui),
-                Tab::System => self.render_system(ui),
+                Tab::System => self.render_system(ui, ctx),
             }
         });
 
@@ -1022,20 +1926,23 @@ impl NexusApp {
     }
 
     fn render_window_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let btn_size = Vec2::new(30.0, 26.0);
-        let radius = if self.theme == ThemeMode::TngLcars { 10.0 } else { 6.0 };
+        let is_lcars = self.theme == ThemeMode::TngLcars;
+        let btn_size = Vec2::new(28.0, 26.0);
+        let radius = if is_lcars { 13.0 } else { 6.0 };
 
         // Rightmost: Close
         let (close_rect, close_resp) = ui.allocate_exact_size(btn_size, egui::Sense::click());
         let close_bg = if close_resp.hovered() {
-            Color32::from_rgb(220, 53, 69)
+            Color32::from_rgb(235, 90, 90)
+        } else if is_lcars {
+            LCARS_RED
         } else {
             Color32::from_rgb(150, 38, 48)
         };
         ui.painter().rect_filled(close_rect, radius, close_bg);
         let cc = close_rect.center();
-        let d = 5.0_f32;
-        let close_stroke = egui::Stroke::new(2.0_f32, Color32::WHITE);
+        let d = 4.5_f32;
+        let close_stroke = egui::Stroke::new(2.0_f32, if is_lcars { Color32::BLACK } else { Color32::WHITE });
         ui.painter().line_segment([cc + Vec2::new(-d, -d), cc + Vec2::new(d, d)], close_stroke);
         ui.painter().line_segment([cc + Vec2::new(d, -d), cc + Vec2::new(-d, d)], close_stroke);
         if close_resp.on_hover_text("Close").clicked() {
@@ -1047,16 +1954,18 @@ impl NexusApp {
         // Maximize / Restore
         let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(self.maximized));
         let (max_rect, max_resp) = ui.allocate_exact_size(btn_size, egui::Sense::click());
-        let max_bg = if max_resp.hovered() {
+        let max_bg = if is_lcars {
+            if max_resp.hovered() { brighten_color(LCARS_ICE, 24) } else { LCARS_ICE }
+        } else if max_resp.hovered() {
             self.theme.accent()
         } else {
             self.theme.card_bg()
         };
         ui.painter().rect_filled(max_rect, radius, max_bg);
-        let stroke_col = if max_resp.hovered() { Color32::BLACK } else { Color32::WHITE };
+        let stroke_col = if is_lcars || max_resp.hovered() { Color32::BLACK } else { Color32::WHITE };
         let max_stroke = egui::Stroke::new(1.8_f32, stroke_col);
         let mc = max_rect.center();
-        let box_rect = egui::Rect::from_center_size(mc, Vec2::new(10.0, 9.0));
+        let box_rect = egui::Rect::from_center_size(mc, Vec2::new(9.5, 8.5));
         ui.painter().rect_stroke(box_rect, 1.0, max_stroke);
         if is_max {
             let back = box_rect.translate(Vec2::new(2.0, -2.0));
@@ -1077,13 +1986,15 @@ impl NexusApp {
 
         // Minimize
         let (min_rect, min_resp) = ui.allocate_exact_size(btn_size, egui::Sense::click());
-        let min_bg = if min_resp.hovered() {
+        let min_bg = if is_lcars {
+            if min_resp.hovered() { brighten_color(LCARS_PERIWINKLE, 24) } else { LCARS_PERIWINKLE }
+        } else if min_resp.hovered() {
             self.theme.accent()
         } else {
             self.theme.card_bg()
         };
         ui.painter().rect_filled(min_rect, radius, min_bg);
-        let min_col = if min_resp.hovered() { Color32::BLACK } else { Color32::WHITE };
+        let min_col = if is_lcars || min_resp.hovered() { Color32::BLACK } else { Color32::WHITE };
         let min_c = min_rect.center();
         ui.painter().line_segment(
             [min_c + Vec2::new(-5.0, 3.0), min_c + Vec2::new(5.0, 3.0)],
@@ -1098,7 +2009,22 @@ impl NexusApp {
         }
 
         // Refresh
-        if ui
+        if is_lcars {
+            if lcars_pill_btn(
+                ui,
+                "REFRESH",
+                LCARS_ICE,
+                Color32::BLACK,
+                None,
+                26.0,
+                10.5,
+            )
+            .on_hover_text("Refresh libraries, photos, mics & status")
+            .clicked()
+            {
+                self.reload_all();
+            }
+        } else if ui
             .add_sized([64.0, 26.0], egui::Button::new("Refresh"))
             .on_hover_text("Refresh libraries, photos, mics & status")
             .clicked()
@@ -1124,64 +2050,107 @@ impl NexusApp {
     fn render_hub(&mut self, ui: &mut egui::Ui) {
         let accent = self.theme.accent();
         let card_bg = self.theme.card_bg();
-        ui.heading(RichText::new(format!("{} — Offline Hub", self.cfg.app_title)).color(accent));
-        ui.label("100% native Rust · Direct SQLite, Offline Wiki, Local/API AI, and Voice Control.");
+        let is_lcars = self.theme == ThemeMode::TngLcars;
+        let card_stroke = |col: Color32| {
+            if is_lcars {
+                Stroke::new(1.5, col)
+            } else {
+                Stroke::NONE
+            }
+        };
+        ui.heading(
+            RichText::new(if is_lcars {
+                format!("{} — COMMAND HUB", self.cfg.app_title.to_uppercase())
+            } else {
+                format!("{} — Offline Hub", self.cfg.app_title)
+            })
+            .color(if is_lcars { LCARS_GOLD } else { accent }),
+        );
+        ui.label(
+            RichText::new("100% native Rust · Direct SQLite, Offline Wiki, Local/API AI, and Voice Control.")
+                .color(if is_lcars { LCARS_ICE } else { LCARS_CREAM }),
+        );
         ui.add_space(10.0);
 
         ui.columns(4, |cols| {
-            egui::Frame::none().fill(card_bg).rounding(10.0).inner_margin(12.0).show(&mut cols[0], |ui| {
-                ui.label(RichText::new("Music").strong().size(15.0).color(accent));
-                ui.label(format!("{} tracks", self.music.tracks.len()));
-                ui.label(format!("{} libraries", self.music.libraries.len()));
-                if ui.button("Open Music").clicked() {
-                    self.tab = Tab::Music;
-                }
-            });
-            egui::Frame::none().fill(card_bg).rounding(10.0).inner_margin(12.0).show(&mut cols[1], |ui| {
-                ui.label(RichText::new("Media & Photos").strong().size(15.0).color(accent));
-                ui.label(format!("{} assets", self.media_meta.total_count));
-                ui.label(format!("{} timeline months", self.media_timeline.len()));
-                if ui.button("Open Timeline").clicked() {
-                    self.tab = Tab::Media;
-                }
-            });
-            egui::Frame::none().fill(card_bg).rounding(10.0).inner_margin(12.0).show(&mut cols[2], |ui| {
-                ui.label(RichText::new("Offline Wiki").strong().size(15.0).color(accent));
-                ui.label(if self.wiki_book.is_some() { "Connected (Kiwix)" } else { "Not connected" });
-                ui.label(format!("{} research docs", self.research.docs.len()));
-                if ui.button("Open Offline Wiki").clicked() {
-                    self.tab = Tab::Wiki;
-                }
-            });
-            egui::Frame::none().fill(card_bg).rounding(10.0).inner_margin(12.0).show(&mut cols[3], |ui| {
-                ui.label(RichText::new("AI & Voice").strong().size(15.0).color(accent));
-                ui.label(self.cfg.ai.provider.label());
-                ui.label(format!("Wake word: '{}'", self.cfg.voice.wake_word));
-                if ui.button("Open AI & Voice").clicked() {
-                    self.tab = Tab::AiVoice;
-                }
-            });
+            egui::Frame::none()
+                .fill(card_bg)
+                .stroke(card_stroke(LCARS_ORANGE))
+                .rounding(10.0)
+                .inner_margin(12.0)
+                .show(&mut cols[0], |ui| {
+                    ui.label(RichText::new(if is_lcars { "MUSIC" } else { "Music" }).strong().size(15.0).color(LCARS_ORANGE));
+                    ui.label(format!("{} tracks", self.music.tracks.len()));
+                    ui.label(format!("{} libraries", self.music.libraries.len()));
+                    if ui.button("Open Music").clicked() {
+                        self.tab = Tab::Music;
+                    }
+                });
+            egui::Frame::none()
+                .fill(card_bg)
+                .stroke(card_stroke(LCARS_LAVENDER))
+                .rounding(10.0)
+                .inner_margin(12.0)
+                .show(&mut cols[1], |ui| {
+                    ui.label(RichText::new(if is_lcars { "MEDIA & PHOTOS" } else { "Media & Photos" }).strong().size(15.0).color(if is_lcars { LCARS_LAVENDER } else { accent }));
+                    ui.label(format!("{} assets", self.media_meta.total_count));
+                    ui.label(format!("{} timeline months", self.media_timeline.len()));
+                    if ui.button("Open Timeline").clicked() {
+                        self.tab = Tab::Media;
+                    }
+                });
+            egui::Frame::none()
+                .fill(card_bg)
+                .stroke(card_stroke(LCARS_GOLD))
+                .rounding(10.0)
+                .inner_margin(12.0)
+                .show(&mut cols[2], |ui| {
+                    ui.label(RichText::new(if is_lcars { "OFFLINE WIKI" } else { "Offline Wiki" }).strong().size(15.0).color(if is_lcars { LCARS_GOLD } else { accent }));
+                    ui.label(if self.wiki_book.is_some() { "Connected (Kiwix)" } else { "Not connected" });
+                    ui.label(format!("{} research docs", self.research.docs.len()));
+                    if ui.button("Open Offline Wiki").clicked() {
+                        self.tab = Tab::Wiki;
+                    }
+                });
+            egui::Frame::none()
+                .fill(card_bg)
+                .stroke(card_stroke(LCARS_PERIWINKLE))
+                .rounding(10.0)
+                .inner_margin(12.0)
+                .show(&mut cols[3], |ui| {
+                    ui.label(RichText::new(if is_lcars { "AI & VOICE" } else { "AI & Voice" }).strong().size(15.0).color(if is_lcars { LCARS_PERIWINKLE } else { accent }));
+                    ui.label(self.cfg.ai.provider.label());
+                    ui.label(format!("Wake word: '{}'", self.cfg.voice.wake_word));
+                    if ui.button("Open AI & Voice").clicked() {
+                        self.tab = Tab::AiVoice;
+                    }
+                });
         });
 
         ui.add_space(12.0);
-        egui::Frame::none().fill(card_bg).rounding(10.0).inner_margin(12.0).show(ui, |ui| {
-            ui.label(RichText::new("System & Power Guard").strong().size(15.0).color(accent));
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!("RAM: {:.1} / {:.1} GB", self.health.mem_used_gb, self.health.mem_total_gb));
-                ui.separator();
-                ui.label(format!("Disk Free: {:.1} / {:.1} GB", self.health.disk_avail_gb, self.health.disk_total_gb));
-                ui.separator();
-                ui.label(format!("Load: {}", self.health.load_avg));
-                if !self.cfg.keepawake_status_path.is_empty() {
+        egui::Frame::none()
+            .fill(card_bg)
+            .stroke(card_stroke(LCARS_ICE))
+            .rounding(10.0)
+            .inner_margin(12.0)
+            .show(ui, |ui| {
+                ui.label(RichText::new(if is_lcars { "SYSTEM & POWER GUARD" } else { "System & Power Guard" }).strong().size(15.0).color(if is_lcars { LCARS_ICE } else { accent }));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("RAM: {:.1} / {:.1} GB", self.health.mem_used_gb, self.health.mem_total_gb));
                     ui.separator();
-                    ui.label(if self.health.keepawake.inhibited {
-                        format!("Keep-Awake: ON ({})", self.health.keepawake.reasons.join(", "))
-                    } else {
-                        "Keep-Awake: Auto Idle Ready".to_string()
-                    });
-                }
+                    ui.label(format!("Disk Free: {:.1} / {:.1} GB", self.health.disk_avail_gb, self.health.disk_total_gb));
+                    ui.separator();
+                    ui.label(format!("Load: {}", self.health.load_avg));
+                    if !self.cfg.keepawake_status_path.is_empty() {
+                        ui.separator();
+                        ui.label(if self.health.keepawake.inhibited {
+                            format!("Keep-Awake: ON ({})", self.health.keepawake.reasons.join(", "))
+                        } else {
+                            "Keep-Awake: Auto Idle Ready".to_string()
+                        });
+                    }
+                });
             });
-        });
 
         ui.add_space(10.0);
         ui.label(RichText::new("Configured Apps").strong().size(15.0));
@@ -2174,158 +3143,860 @@ impl NexusApp {
         });
     }
 
-    fn render_system(&mut self, ui: &mut egui::Ui) {
-        let accent = self.theme.accent();
+    fn save_and_reload_from_settings(&mut self, ctx: &egui::Context) {
+        self.cfg.voice.helper_cmd = split_cmd_args(&self.voice_helper_str);
+        self.cfg.voice.tts_cmd = split_cmd_args(&self.voice_tts_str);
+        self.theme.apply(ctx);
+        match self.cfg.save() {
+            Ok(()) => {
+                self.vault_dir = PathBuf::from(self.cfg.expand(&self.cfg.vault_root));
+                self.reload_all();
+                self.toast("Saved config and reloaded all libraries");
+            }
+            Err(e) => self.toast(e),
+        }
+    }
+
+    fn run_connection_tests(&mut self) {
+        let mut results = Vec::new();
+        for (label, raw) in [
+            ("Music DB", self.cfg.music_db_path.clone()),
+            ("Media DB", self.cfg.media_db_path.clone()),
+            ("Research DB", self.cfg.research_db_path.clone()),
+        ] {
+            let exp = self.cfg.expand(&raw);
+            if exp.is_empty() {
+                results.push((label.to_string(), false, "Not configured".to_string()));
+            } else if Path::new(&exp).exists() {
+                results.push((label.to_string(), true, format!("Reachable ({})", exp)));
+            } else if cached_db_path(&exp).exists() {
+                results.push((label.to_string(), true, "Using local cached DB snapshot".to_string()));
+            } else {
+                results.push((label.to_string(), false, format!("Missing: {}", exp)));
+            }
+        }
+        for (label, raw) in [
+            ("Thumbnails Dir", self.cfg.media_thumbs_dir.clone()),
+            ("Vault Root", self.cfg.vault_root.clone()),
+        ] {
+            let exp = self.cfg.expand(&raw);
+            if !exp.is_empty() && Path::new(&exp).exists() {
+                results.push((label.to_string(), true, format!("Mounted ({})", exp)));
+            } else {
+                results.push((label.to_string(), false, format!("Missing: {}", exp)));
+            }
+        }
+        if self.cfg.wiki_url.trim().is_empty() {
+            results.push(("Offline Wiki (Kiwix)".to_string(), false, "No wiki_url set".to_string()));
+        } else {
+            match discover_book(&self.cfg.wiki_url) {
+                Ok(b) => {
+                    self.wiki_book = Some(b.clone());
+                    self.wiki_error = None;
+                    results.push(("Offline Wiki (Kiwix)".to_string(), true, format!("Book: {}", b)));
+                }
+                Err(e) => results.push(("Offline Wiki (Kiwix)".to_string(), false, e)),
+            }
+        }
+        if self.cfg.ai.provider.needs_api_key() {
+            let ok = !self.cfg.ai.api_key.trim().is_empty();
+            results.push((
+                format!("AI ({})", self.cfg.ai.provider.label()),
+                ok,
+                if ok {
+                    format!("API key set · model {}", self.cfg.ai.model)
+                } else {
+                    "API key is empty".to_string()
+                },
+            ));
+        } else {
+            match list_local_models(&self.cfg.ai) {
+                Ok(models) => results.push((
+                    format!("AI ({})", self.cfg.ai.provider.label()),
+                    true,
+                    format!("{} local model(s) ready", models.len()),
+                )),
+                Err(e) => results.push((format!("AI ({})", self.cfg.ai.provider.label()), false, e)),
+            }
+        }
+        self.conn_test_results = results;
+        self.toast("Connection test complete");
+    }
+
+    fn settings_code_block(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        title: &str,
+        snippet: &str,
+    ) {
+        let is_lcars = self.theme == ThemeMode::TngLcars;
         let card_bg = self.theme.card_bg();
-        ui.heading(RichText::new("System Health & Settings").color(accent));
+        egui::Frame::none()
+            .fill(if is_lcars { Color32::from_rgb(8, 8, 14) } else { card_bg })
+            .stroke(Stroke::new(1.0, if is_lcars { LCARS_PERIWINKLE } else { Color32::from_rgb(55, 65, 85) }))
+            .rounding(8.0)
+            .inner_margin(8.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(title).strong().color(if is_lcars { LCARS_GOLD } else { self.theme.accent() }));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Copy").clicked() {
+                            ctx.copy_text(snippet.to_string());
+                            self.toast(format!("Copied: {}", title));
+                        }
+                    });
+                });
+                ui.add_space(3.0);
+                ui.label(RichText::new(snippet).monospace().size(12.0).color(LCARS_CREAM));
+            });
+        ui.add_space(6.0);
+    }
+
+    fn render_system(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let accent = self.theme.accent();
+        let secondary = self.theme.secondary();
+        let card_bg = self.theme.card_bg();
+        let is_lcars = self.theme == ThemeMode::TngLcars;
+        let frame_stroke = |col: Color32| {
+            if is_lcars {
+                Stroke::new(1.5, col)
+            } else {
+                Stroke::NONE
+            }
+        };
+
+        ui.horizontal_wrapped(|ui| {
+            ui.heading(
+                RichText::new(if is_lcars {
+                    "SETTINGS & MULTI-DEVICE SERVER SETUP"
+                } else {
+                    "Settings, Hardware & Home Server Setup"
+                })
+                .color(if is_lcars { LCARS_GOLD } else { accent }),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("Config: {}", AppConfig::config_path().display()))
+                        .small()
+                        .weak(),
+                );
+            });
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            for (sub, lbl, lcars_col) in [
+                (SettingsSubTab::General, "General & Hardware", LCARS_ORANGE),
+                (SettingsSubTab::ServerPaths, "Server & Libraries", LCARS_GOLD),
+                (SettingsSubTab::AiVoice, "AI, API & Voice", LCARS_LAVENDER),
+                (SettingsSubTab::AppsServices, "Apps & Services", LCARS_ICE),
+                (SettingsSubTab::ServerGuide, "Server Setup Guide", LCARS_PEACH),
+            ] {
+                let active = self.settings_tab == sub;
+                if is_lcars {
+                    if lcars_pill_btn(
+                        ui,
+                        &lbl.to_uppercase(),
+                        if active { lcars_col } else { LCARS_CARD },
+                        if active { Color32::BLACK } else { lcars_col },
+                        Some(lcars_col),
+                        28.0,
+                        11.5,
+                    )
+                    .clicked()
+                    {
+                        self.settings_tab = sub;
+                    }
+                } else if ui.selectable_label(active, lbl).clicked() {
+                    self.settings_tab = sub;
+                }
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button(RichText::new("Save & Reload All").strong().color(accent))
+                .clicked()
+            {
+                self.save_and_reload_from_settings(ctx);
+            }
+            if ui.button("Test All Connections").clicked() {
+                self.run_connection_tests();
+            }
+        });
+        ui.separator();
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            if !self.cfg.keepawake_status_path.is_empty() {
-                egui::Frame::none().fill(card_bg).rounding(10.0).inner_margin(12.0).show(ui, |ui| {
-                    ui.label(RichText::new("Smart Idle / Power Saver Guard").strong().size(15.0));
-                    ui.label(if self.health.keepawake.inhibited {
-                        "Status: INHIBITED (Screen stays awake)"
-                    } else {
-                        "Status: IDLE (Power Saver active)"
-                    });
-                    if !self.health.keepawake.reasons.is_empty() {
-                        ui.label(format!("Triggers: {}", self.health.keepawake.reasons.join(" · ")));
-                    }
-                    ui.horizontal(|ui| {
-                        let mut forced = self.health.keepawake.manual_force;
-                        if ui.checkbox(&mut forced, "Always-Awake Manual Override").changed() {
-                            set_keepawake_force(&self.cfg, forced);
-                            self.health = read_system_health(&self.cfg);
-                        }
-                        if ui.button("Refresh").clicked() {
-                            self.health = read_system_health(&self.cfg);
-                        }
-                    });
-                });
-                ui.add_space(8.0);
-            }
+            match self.settings_tab {
+                SettingsSubTab::General => {
+                    egui::Frame::none()
+                        .fill(card_bg)
+                        .stroke(frame_stroke(LCARS_ORANGE))
+                        .rounding(10.0)
+                        .inner_margin(12.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Appearance & Branding").strong().size(15.0).color(accent));
+                            egui::Grid::new("gen_brand_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                                ui.label("Application Title:");
+                                ui.add(egui::TextEdit::singleline(&mut self.cfg.app_title).desired_width(320.0));
+                                ui.end_row();
 
-            if !self.cfg.touchscreen_device.trim().is_empty() {
-                egui::Frame::none().fill(card_bg).rounding(10.0).inner_margin(12.0).show(ui, |ui| {
-                    ui.label(RichText::new("Touchscreen Control").strong().size(15.0));
-                    let ts_label = match self.health.touchscreen_on {
-                        Some(true) => "Touchscreen: ON",
-                        Some(false) => "Touchscreen: OFF",
-                        None => "Touchscreen: Unknown",
-                    };
-                    ui.label(ts_label);
-                    ui.horizontal(|ui| {
-                        if ui.button("Turn ON").clicked() {
-                            match toggle_touchscreen(&self.cfg, true) {
-                                Ok(_) => self.toast("Touchscreen enabled"),
-                                Err(e) => self.toast(e),
+                                ui.label("Visual Skin / Theme:");
+                                ui.horizontal_wrapped(|ui| {
+                                    for mode in [ThemeMode::Dark, ThemeMode::NightMirror, ThemeMode::TngLcars] {
+                                        let sel = self.theme == mode;
+                                        if ui.selectable_label(sel, mode.label()).clicked() {
+                                            self.theme = mode;
+                                            self.theme.apply(ctx);
+                                            self.cfg.theme = mode.key().to_string();
+                                            let _ = self.cfg.save();
+                                        }
+                                    }
+                                });
+                                ui.end_row();
+
+                                ui.label("Display Mode:");
+                                let fs_lbl = if self.fullscreen {
+                                    "Exit Big Picture Fullscreen"
+                                } else {
+                                    "Enter Big Picture Fullscreen"
+                                };
+                                if ui.button(fs_lbl).clicked() {
+                                    self.fullscreen = !self.fullscreen;
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+                                }
+                                ui.end_row();
+                            });
+                        });
+
+                    ui.add_space(8.0);
+                    egui::Frame::none()
+                        .fill(card_bg)
+                        .stroke(frame_stroke(LCARS_ICE))
+                        .rounding(10.0)
+                        .inner_margin(12.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Hardware, Power Guard & Touchscreen").strong().size(15.0).color(secondary));
+                            ui.label(format!(
+                                "RAM: {:.2} / {:.2} GB  |  Disk Free: {:.1} / {:.1} GB  |  Load: {}",
+                                self.health.mem_used_gb,
+                                self.health.mem_total_gb,
+                                self.health.disk_avail_gb,
+                                self.health.disk_total_gb,
+                                self.health.load_avg
+                            ));
+                            ui.add_space(6.0);
+                            egui::Grid::new("gen_hw_grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                                ui.label("Keep-Awake Status JSON:");
+                                ui.add(egui::TextEdit::singleline(&mut self.cfg.keepawake_status_path).desired_width(360.0));
+                                ui.end_row();
+
+                                ui.label("Keep-Awake Force File:");
+                                ui.add(egui::TextEdit::singleline(&mut self.cfg.keepawake_force_path).desired_width(360.0));
+                                ui.end_row();
+
+                                ui.label("Touchscreen Device (xinput):");
+                                ui.add(egui::TextEdit::singleline(&mut self.cfg.touchscreen_device).desired_width(360.0));
+                                ui.end_row();
+                            });
+
+                            if !self.cfg.keepawake_status_path.trim().is_empty() {
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    let mut forced = self.health.keepawake.manual_force;
+                                    if ui.checkbox(&mut forced, "Always-Awake Manual Override").changed() {
+                                        set_keepawake_force(&self.cfg, forced);
+                                        self.health = read_system_health(&self.cfg);
+                                    }
+                                    ui.label(if self.health.keepawake.inhibited {
+                                        format!("Status: AWAKE ({})", self.health.keepawake.reasons.join(", "))
+                                    } else {
+                                        "Status: Power Saver Ready".to_string()
+                                    });
+                                });
                             }
-                            self.health = read_system_health(&self.cfg);
-                        }
-                        if ui.button("Turn OFF").clicked() {
-                            match toggle_touchscreen(&self.cfg, false) {
-                                Ok(_) => self.toast("Touchscreen disabled"),
-                                Err(e) => self.toast(e),
+
+                            if !self.cfg.touchscreen_device.trim().is_empty() {
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    let ts_label = match self.health.touchscreen_on {
+                                        Some(true) => "Touchscreen: ON",
+                                        Some(false) => "Touchscreen: OFF",
+                                        None => "Touchscreen: Unknown",
+                                    };
+                                    ui.label(ts_label);
+                                    if ui.button("Turn ON").clicked() {
+                                        match toggle_touchscreen(&self.cfg, true) {
+                                            Ok(_) => self.toast("Touchscreen enabled"),
+                                            Err(e) => self.toast(e),
+                                        }
+                                        self.health = read_system_health(&self.cfg);
+                                    }
+                                    if ui.button("Turn OFF").clicked() {
+                                        match toggle_touchscreen(&self.cfg, false) {
+                                            Ok(_) => self.toast("Touchscreen disabled"),
+                                            Err(e) => self.toast(e),
+                                        }
+                                        self.health = read_system_health(&self.cfg);
+                                    }
+                                });
                             }
-                            self.health = read_system_health(&self.cfg);
-                        }
-                    });
-                });
-                ui.add_space(8.0);
-            }
+                        });
 
-            egui::Frame::none().fill(card_bg).rounding(10.0).inner_margin(12.0).show(ui, |ui| {
-                ui.label(RichText::new("Hardware & Local Services").strong().size(15.0));
-                ui.label(format!(
-                    "RAM: {:.2} / {:.2} GB  |  Disk Free: {:.1} / {:.1} GB  |  Load: {}",
-                    self.health.mem_used_gb,
-                    self.health.mem_total_gb,
-                    self.health.disk_avail_gb,
-                    self.health.disk_total_gb,
-                    self.health.load_avg
-                ));
-                for (svc, state) in &self.health.services {
-                    let col = if state == "active" {
-                        Color32::from_rgb(74, 222, 128)
+                    if !self.conn_test_results.is_empty() {
+                        ui.add_space(8.0);
+                        egui::Frame::none()
+                            .fill(card_bg)
+                            .stroke(frame_stroke(LCARS_GOLD))
+                            .rounding(10.0)
+                            .inner_margin(12.0)
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Connection Check Results").strong().size(15.0).color(LCARS_GOLD));
+                                for (name, ok, detail) in &self.conn_test_results {
+                                    let col = if *ok {
+                                        Color32::from_rgb(74, 222, 128)
+                                    } else {
+                                        Color32::from_rgb(251, 191, 36)
+                                    };
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(RichText::new(if *ok { "[PASS]" } else { "[FAIL]" }).color(col).strong());
+                                        ui.label(RichText::new(format!("{}:", name)).strong());
+                                        ui.label(detail);
+                                    });
+                                }
+                            });
+                    }
+
+                    ui.add_space(8.0);
+                    if ui.button("Reset Form to Clean Defaults (Click Save to Apply)").clicked() {
+                        self.cfg = AppConfig::default();
+                        self.voice_helper_str = self.cfg.voice.helper_cmd.join(" ");
+                        self.voice_tts_str = self.cfg.voice.tts_cmd.join(" ");
+                        self.toast("Loaded default config values (click Save & Reload All to persist)");
+                    }
+                }
+
+                SettingsSubTab::ServerPaths => {
+                    egui::Frame::none()
+                        .fill(card_bg)
+                        .stroke(frame_stroke(LCARS_GOLD))
+                        .rounding(10.0)
+                        .inner_margin(12.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Quick Deployment Presets").strong().size(15.0).color(LCARS_GOLD));
+                            ui.label(RichText::new("Pick how this device connects to your libraries, then adjust paths below and Save.").small().weak());
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("Standalone (This Machine)").clicked() {
+                                    self.cfg.music_db_path = "~/Music/navidrome.db".to_string();
+                                    self.cfg.media_db_path = "~/.local/share/nexus-media/media.sqlite3".to_string();
+                                    self.cfg.media_thumbs_dir = "~/.local/share/nexus-media/thumbnails".to_string();
+                                    self.cfg.research_db_path = "~/.local/share/nexus-research/research.sqlite3".to_string();
+                                    self.cfg.vault_root = "~/Vault".to_string();
+                                    self.cfg.wiki_url = "http://127.0.0.1:8787".to_string();
+                                    self.cfg.path_rewrites.clear();
+                                    self.toast("Applied Standalone preset");
+                                }
+                                if ui.button("Mac Client -> Home Server (SMB + SSH Tunnel)").clicked() {
+                                    self.cfg.music_db_path = "/Volumes/Home/nexus/navidrome_data/navidrome.db".to_string();
+                                    self.cfg.media_db_path = "/Volumes/Home/.local/share/nexus-media/media.sqlite3".to_string();
+                                    self.cfg.media_thumbs_dir = "/Volumes/Home/.local/share/nexus-media/thumbnails".to_string();
+                                    self.cfg.research_db_path = "/Volumes/Home/.local/share/nexus-research/research.sqlite3".to_string();
+                                    self.cfg.vault_root = "/Volumes/Vault".to_string();
+                                    self.cfg.wiki_url = "http://127.0.0.1:8787".to_string();
+                                    self.cfg.path_rewrites = vec![PathRewrite {
+                                        from: format!("/home/{}/Vault", self.guide_user),
+                                        to: "/Volumes/Vault".to_string(),
+                                    }];
+                                    self.toast("Applied Mac Client preset (adjust share subpath if needed)");
+                                }
+                                if ui.button("Linux Client -> Home Server (SMB/CIFS)").clicked() {
+                                    self.cfg.music_db_path = "/mnt/server/nexus/navidrome_data/navidrome.db".to_string();
+                                    self.cfg.media_db_path = "/mnt/server/.local/share/nexus-media/media.sqlite3".to_string();
+                                    self.cfg.media_thumbs_dir = "/mnt/server/.local/share/nexus-media/thumbnails".to_string();
+                                    self.cfg.research_db_path = "/mnt/server/.local/share/nexus-research/research.sqlite3".to_string();
+                                    self.cfg.vault_root = "/mnt/vault".to_string();
+                                    self.cfg.wiki_url = "http://127.0.0.1:8787".to_string();
+                                    self.cfg.path_rewrites = vec![PathRewrite {
+                                        from: format!("/home/{}/Vault", self.guide_user),
+                                        to: "/mnt/vault".to_string(),
+                                    }];
+                                    self.toast("Applied Linux Client preset");
+                                }
+                            });
+                        });
+
+                    ui.add_space(8.0);
+                    egui::Frame::none()
+                        .fill(card_bg)
+                        .stroke(frame_stroke(LCARS_ORANGE))
+                        .rounding(10.0)
+                        .inner_margin(12.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Library Paths & Local/Server Endpoints").strong().size(15.0).color(accent));
+                            let status_badge = |ui: &mut egui::Ui, cfg: &AppConfig, raw: &str, is_db: bool| {
+                                let exp = cfg.expand(raw);
+                                let (txt, col) = if exp.is_empty() {
+                                    ("UNSET", Color32::GRAY)
+                                } else if Path::new(&exp).exists() {
+                                    ("OK", Color32::from_rgb(74, 222, 128))
+                                } else if is_db && cached_db_path(&exp).exists() {
+                                    ("CACHED", LCARS_ICE)
+                                } else {
+                                    ("MISSING", Color32::from_rgb(248, 113, 113))
+                                };
+                                ui.label(RichText::new(txt).small().strong().color(col));
+                            };
+                            let cfg_ro = self.cfg.clone();
+                            egui::Grid::new("paths_grid").num_columns(3).spacing([10.0, 6.0]).show(ui, |ui| {
+                                ui.label("Music DB (Navidrome):");
+                                ui.add(egui::TextEdit::singleline(&mut self.cfg.music_db_path).desired_width(370.0));
+                                status_badge(ui, &cfg_ro, &self.cfg.music_db_path, true);
+                                ui.end_row();
+
+                                ui.label("Media Timeline DB:");
+                                ui.add(egui::TextEdit::singleline(&mut self.cfg.media_db_path).desired_width(370.0));
+                                status_badge(ui, &cfg_ro, &self.cfg.media_db_path, true);
+                                ui.end_row();
+
+                                ui.label("Media Thumbnails Dir:");
+                                ui.add(egui::TextEdit::singleline(&mut self.cfg.media_thumbs_dir).desired_width(370.0));
+                                status_badge(ui, &cfg_ro, &self.cfg.media_thumbs_dir, false);
+                                ui.end_row();
+
+                                ui.label("Research Notes DB:");
+                                ui.add(egui::TextEdit::singleline(&mut self.cfg.research_db_path).desired_width(370.0));
+                                status_badge(ui, &cfg_ro, &self.cfg.research_db_path, true);
+                                ui.end_row();
+
+                                ui.label("Vault Root Folder:");
+                                ui.add(egui::TextEdit::singleline(&mut self.cfg.vault_root).desired_width(370.0));
+                                status_badge(ui, &cfg_ro, &self.cfg.vault_root, false);
+                                ui.end_row();
+
+                                ui.label("Offline Wiki (Kiwix URL):");
+                                ui.add(egui::TextEdit::singleline(&mut self.cfg.wiki_url).desired_width(370.0));
+                                let wiki_col = if self.wiki_book.is_some() {
+                                    Color32::from_rgb(74, 222, 128)
+                                } else {
+                                    Color32::from_rgb(251, 191, 36)
+                                };
+                                ui.label(RichText::new(if self.wiki_book.is_some() { "ONLINE" } else { "OFFLINE" }).small().strong().color(wiki_col));
+                                ui.end_row();
+                            });
+
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Network-mount SQLite indexes are cached locally in ~/.cache/nexus-desktop/db for instant startup.").small().weak());
+                                if ui.button("Sync Remote DBs Now").clicked() {
+                                    sync_remote_dbs_async(&self.cfg, self.db_sync_done.clone());
+                                    self.toast("Background DB sync triggered");
+                                }
+                            });
+                        });
+
+                    ui.add_space(8.0);
+                    egui::Frame::none()
+                        .fill(card_bg)
+                        .stroke(frame_stroke(LCARS_PERIWINKLE))
+                        .rounding(10.0)
+                        .inner_margin(12.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Server-to-Client Path Rewrites").strong().size(15.0).color(LCARS_PERIWINKLE));
+                            ui.label(RichText::new("Maps paths recorded inside your server's SQLite DBs to where those folders are mounted on this computer.").small().weak());
+                            ui.add_space(4.0);
+                            let mut rm_idx: Option<usize> = None;
+                            for (idx, rw) in self.cfg.path_rewrites.iter().enumerate() {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(format!("{}  ->  {}", rw.from, rw.to)).monospace().small());
+                                    if ui.button("Remove").clicked() {
+                                        rm_idx = Some(idx);
+                                    }
+                                });
+                            }
+                            if let Some(idx) = rm_idx {
+                                self.cfg.path_rewrites.remove(idx);
+                            }
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("From:");
+                                ui.add(egui::TextEdit::singleline(&mut self.new_rw_from).hint_text("/home/myuser/Vault").desired_width(190.0));
+                                ui.label("To:");
+                                ui.add(egui::TextEdit::singleline(&mut self.new_rw_to).hint_text("/Volumes/Vault").desired_width(170.0));
+                                if ui.button("Add Rewrite").clicked()
+                                    && !self.new_rw_from.trim().is_empty()
+                                    && !self.new_rw_to.trim().is_empty()
+                                {
+                                    self.cfg.path_rewrites.push(PathRewrite {
+                                        from: self.new_rw_from.trim().to_string(),
+                                        to: self.new_rw_to.trim().to_string(),
+                                    });
+                                    self.new_rw_from.clear();
+                                    self.new_rw_to.clear();
+                                }
+                            });
+                        });
+                }
+
+                SettingsSubTab::AiVoice => {
+                    egui::Frame::none()
+                        .fill(card_bg)
+                        .stroke(frame_stroke(LCARS_LAVENDER))
+                        .rounding(10.0)
+                        .inner_margin(12.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("AI Backend & API Configuration").strong().size(15.0).color(LCARS_LAVENDER));
+                            egui::Grid::new("set_ai_grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                                ui.label("Provider:");
+                                egui::ComboBox::from_id_salt("set_ai_provider")
+                                    .selected_text(self.cfg.ai.provider.label())
+                                    .show_ui(ui, |ui| {
+                                        for prov in [
+                                            AiProvider::Ollama,
+                                            AiProvider::LocalOpenAi,
+                                            AiProvider::OpenAi,
+                                            AiProvider::Gemini,
+                                            AiProvider::Anthropic,
+                                            AiProvider::Custom,
+                                        ] {
+                                            if ui.selectable_value(&mut self.cfg.ai.provider, prov.clone(), prov.label()).clicked() {
+                                                self.cfg.ai.base_url = prov.default_base_url().to_string();
+                                                self.cfg.ai.model = prov.default_model().to_string();
+                                            }
+                                        }
+                                    });
+                                ui.end_row();
+
+                                ui.label("Base URL:");
+                                ui.add(egui::TextEdit::singleline(&mut self.cfg.ai.base_url).desired_width(340.0));
+                                ui.end_row();
+
+                                ui.label("Model:");
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add(egui::TextEdit::singleline(&mut self.cfg.ai.model).desired_width(210.0));
+                                    if ui.button("Discover Models").clicked() {
+                                        match list_local_models(&self.cfg.ai) {
+                                            Ok(list) => {
+                                                self.ai_models_status = format!("{} found", list.len());
+                                                self.ai_models = list;
+                                            }
+                                            Err(e) => self.ai_models_status = e,
+                                        }
+                                    }
+                                    if !self.ai_models.is_empty() {
+                                        egui::ComboBox::from_id_salt("set_ai_models")
+                                            .selected_text("Pick Model")
+                                            .show_ui(ui, |ui| {
+                                                for m in &self.ai_models {
+                                                    ui.selectable_value(&mut self.cfg.ai.model, m.clone(), m);
+                                                }
+                                            });
+                                    }
+                                    if !self.ai_models_status.is_empty() {
+                                        ui.label(RichText::new(&self.ai_models_status).small().weak());
+                                    }
+                                });
+                                ui.end_row();
+
+                                ui.label("API Key (Stored 0600 locally):");
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.cfg.ai.api_key)
+                                            .password(!self.show_api_key)
+                                            .desired_width(260.0),
+                                    );
+                                    ui.checkbox(&mut self.show_api_key, "Show");
+                                });
+                                ui.end_row();
+
+                                ui.label("System Prompt:");
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut self.cfg.ai.system_prompt)
+                                        .desired_rows(2)
+                                        .desired_width(360.0),
+                                );
+                                ui.end_row();
+                            });
+
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(&mut self.cfg.ai.ground_with_wiki, "Ground answers with Offline Wiki & Research DB");
+                                ui.checkbox(&mut self.cfg.ai.speak_replies, "Speak AI replies aloud via TTS");
+                            });
+                        });
+
+                    ui.add_space(8.0);
+                    egui::Frame::none()
+                        .fill(card_bg)
+                        .stroke(frame_stroke(LCARS_GOLD))
+                        .rounding(10.0)
+                        .inner_margin(12.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Microphone, Wake Word & Offline Speech").strong().size(15.0).color(LCARS_GOLD));
+                            if ui
+                                .checkbox(&mut self.cfg.voice.enabled, "Enable Microphone & Voice Control")
+                                .changed()
+                            {
+                                if !self.cfg.voice.enabled {
+                                    self.voice.stop();
+                                    self.voice_status = "Disabled".to_string();
+                                } else {
+                                    self.voice_status = "Idle".to_string();
+                                }
+                            }
+                            egui::Grid::new("set_voice_grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                                ui.label("Wake Word:");
+                                ui.add(egui::TextEdit::singleline(&mut self.cfg.voice.wake_word).desired_width(180.0));
+                                ui.end_row();
+
+                                ui.label("Input Microphone:");
+                                ui.horizontal_wrapped(|ui| {
+                                    let selected_label = if self.cfg.voice.input_device.trim().is_empty() {
+                                        "Auto (First Physical Mic)".to_string()
+                                    } else {
+                                        self.cfg.voice.input_device.clone()
+                                    };
+                                    egui::ComboBox::from_id_salt("set_voice_mic")
+                                        .selected_text(selected_label)
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut self.cfg.voice.input_device, String::new(), "Auto (First Physical Mic)");
+                                            for (id, desc) in &self.audio_inputs {
+                                                ui.selectable_value(&mut self.cfg.voice.input_device, id.clone(), desc);
+                                            }
+                                        });
+                                    if ui.button("Refresh Mics").clicked() {
+                                        self.audio_inputs = list_audio_inputs();
+                                    }
+                                });
+                                ui.end_row();
+
+                                ui.label("Voice STT Helper Command:");
+                                ui.add(egui::TextEdit::singleline(&mut self.voice_helper_str).hint_text("~/.local/bin/nexus-voice-helper").desired_width(360.0));
+                                ui.end_row();
+
+                                ui.label("TTS Command:");
+                                ui.add(egui::TextEdit::singleline(&mut self.voice_tts_str).hint_text("/usr/bin/say or /usr/bin/spd-say").desired_width(360.0));
+                                ui.end_row();
+                            });
+                            ui.label(
+                                RichText::new("On Linux, use a local Vosk STT helper + pipewire/spd-say; on macOS, use Apple Speech helper + /usr/bin/say.")
+                                    .small()
+                                    .weak(),
+                            );
+                        });
+                }
+
+                SettingsSubTab::AppsServices => {
+                    egui::Frame::none()
+                        .fill(card_bg)
+                        .stroke(frame_stroke(LCARS_ICE))
+                        .rounding(10.0)
+                        .inner_margin(12.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Configured App Launchers").strong().size(15.0).color(LCARS_ICE));
+                            let mut rm_app: Option<usize> = None;
+                            for (idx, app) in self.cfg.apps.clone().into_iter().enumerate() {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(format!("[{}] {}", app.category, app.name)).strong());
+                                    ui.label(RichText::new(app.cmd.join(" ")).monospace().small().weak());
+                                    if ui.button("Launch").clicked() {
+                                        match launch_app(&self.cfg, &app) {
+                                            Ok(()) => self.toast(format!("Launched {}", app.name)),
+                                            Err(e) => self.toast(e),
+                                        }
+                                    }
+                                    if ui.button("Remove").clicked() {
+                                        rm_app = Some(idx);
+                                    }
+                                });
+                            }
+                            if let Some(idx) = rm_app {
+                                self.cfg.apps.remove(idx);
+                            }
+
+                            ui.separator();
+                            ui.label(RichText::new("Add New Launcher Shortcut").strong());
+                            egui::Grid::new("add_app_grid").num_columns(2).spacing([10.0, 5.0]).show(ui, |ui| {
+                                ui.label("Name:");
+                                ui.add(egui::TextEdit::singleline(&mut self.new_app_name).hint_text("REAPER DAW").desired_width(220.0));
+                                ui.end_row();
+                                ui.label("Category:");
+                                ui.add(egui::TextEdit::singleline(&mut self.new_app_cat).desired_width(220.0));
+                                ui.end_row();
+                                ui.label("Description:");
+                                ui.add(egui::TextEdit::singleline(&mut self.new_app_desc).hint_text("Digital Audio Workstation").desired_width(300.0));
+                                ui.end_row();
+                                ui.label("Command:");
+                                ui.add(egui::TextEdit::singleline(&mut self.new_app_cmd).hint_text("open -a REAPER  (or /usr/local/bin/reaper)").desired_width(340.0));
+                                ui.end_row();
+                            });
+                            if ui.button("Add App Launcher").clicked() {
+                                let cmd = split_cmd_args(&self.new_app_cmd);
+                                if !self.new_app_name.trim().is_empty() && !cmd.is_empty() {
+                                    let id = self.new_app_name.trim().to_lowercase().replace(' ', "-");
+                                    self.cfg.apps.push(LauncherApp {
+                                        id,
+                                        name: self.new_app_name.trim().to_string(),
+                                        category: if self.new_app_cat.trim().is_empty() {
+                                            "Utilities".to_string()
+                                        } else {
+                                            self.new_app_cat.trim().to_string()
+                                        },
+                                        desc: self.new_app_desc.trim().to_string(),
+                                        cmd,
+                                    });
+                                    self.new_app_name.clear();
+                                    self.new_app_desc.clear();
+                                    self.new_app_cmd.clear();
+                                    self.toast("Added app launcher (click Save & Reload All to keep)");
+                                } else {
+                                    self.toast("Enter both an App Name and Command");
+                                }
+                            }
+                        });
+
+                    ui.add_space(8.0);
+                    egui::Frame::none()
+                        .fill(card_bg)
+                        .stroke(frame_stroke(LCARS_PERIWINKLE))
+                        .rounding(10.0)
+                        .inner_margin(12.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Monitored System Services (systemd)").strong().size(15.0).color(LCARS_PERIWINKLE));
+                            let mut rm_svc: Option<usize> = None;
+                            for (idx, svc_name) in self.cfg.system_services.iter().enumerate() {
+                                let state = self
+                                    .health
+                                    .services
+                                    .iter()
+                                    .find(|(s, _)| s == svc_name)
+                                    .map(|(_, st)| st.as_str())
+                                    .unwrap_or("unknown");
+                                let col = if state == "active" {
+                                    Color32::from_rgb(74, 222, 128)
+                                } else {
+                                    Color32::from_rgb(248, 113, 113)
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.label(format!("{:24}", svc_name));
+                                    ui.label(RichText::new(state).color(col).strong());
+                                    if ui.button("Remove").clicked() {
+                                        rm_svc = Some(idx);
+                                    }
+                                });
+                            }
+                            if let Some(idx) = rm_svc {
+                                self.cfg.system_services.remove(idx);
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label("Service name:");
+                                ui.add(egui::TextEdit::singleline(&mut self.new_svc_name).hint_text("ollama, navidrome, smbd").desired_width(220.0));
+                                if ui.button("Add Service").clicked() && !self.new_svc_name.trim().is_empty() {
+                                    self.cfg.system_services.push(self.new_svc_name.trim().to_string());
+                                    self.new_svc_name.clear();
+                                }
+                            });
+                        });
+                }
+
+                SettingsSubTab::ServerGuide => {
+                    let host = if self.guide_host.trim().is_empty() {
+                        "my-server".to_string()
                     } else {
-                        Color32::from_rgb(248, 113, 113)
+                        self.guide_host.trim().to_string()
                     };
-                    ui.horizontal(|ui| {
-                        ui.label(format!("{:24}", svc));
-                        ui.label(RichText::new(state).color(col).strong());
-                    });
+                    let user = if self.guide_user.trim().is_empty() {
+                        "myuser".to_string()
+                    } else {
+                        self.guide_user.trim().to_string()
+                    };
+                    let vault = if self.guide_vault.trim().is_empty() {
+                        format!("/home/{}/Vault", user)
+                    } else {
+                        self.guide_vault.trim().to_string()
+                    };
+
+                    egui::Frame::none()
+                        .fill(card_bg)
+                        .stroke(frame_stroke(LCARS_PEACH))
+                        .rounding(10.0)
+                        .inner_margin(12.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Customize Snippets for Your Server").strong().size(15.0).color(LCARS_PEACH));
+                            ui.label(RichText::new("Fill in your server alias, Linux username, and Vault directory below — all setup commands update live with 1-click Copy.").small().weak());
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Server Host/Alias:");
+                                ui.add(egui::TextEdit::singleline(&mut self.guide_host).desired_width(140.0));
+                                ui.label("Server User:");
+                                ui.add(egui::TextEdit::singleline(&mut self.guide_user).desired_width(120.0));
+                                ui.label("Server Vault Path:");
+                                ui.add(egui::TextEdit::singleline(&mut self.guide_vault).desired_width(220.0));
+                            });
+                        });
+
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("1. Home Server Core Stack (Ubuntu / Debian / Linux Mint)").strong().size(16.0).color(accent));
+                    ui.label("Run your always-on Linux box (old laptop, mini PC, or workstation) as a private encrypted hub for files, music, offline Wikipedia, and local AI.");
+
+                    let core_install = "\
+# 1) Install private mesh VPN (zero open router ports)\n\
+curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up\n\
+# 2) Install SMB file server & Kiwix offline wiki\n\
+sudo apt update && sudo apt install -y samba kiwix-tools\n\
+# 3) Install Local AI (Ollama) and pull a fast offline model\n\
+curl -fsSL https://ollama.com/install.sh | sh\n\
+ollama pull qwen2.5:0.5b";
+                    self.settings_code_block(ui, ctx, "Install Tailscale, Samba, Kiwix & Ollama on Linux Server", core_install);
+
+                    let smb_conf = format!(
+                        "[Home]\n   path = /home/{user}\n   valid users = {user}\n   read only = no\n   browsable = yes\n   create mask = 0644\n   directory mask = 0755\n\n[Vault]\n   path = {vault}\n   valid users = {user}\n   read only = no\n   browsable = yes\n   create mask = 0644\n   directory mask = 0755\n\n# Then set SMB password and restart Samba:\n# sudo smbpasswd -a {user} && sudo systemctl restart smbd",
+                        user = user,
+                        vault = vault
+                    );
+                    self.settings_code_block(ui, ctx, "Samba Shares (/etc/samba/smb.conf)", &smb_conf);
+
+                    let wiki_srv = format!(
+                        "# Download any .zim file from download.kiwix.org/zim/wikipedia/ then run on localhost:\nkiwix-serve --address=127.0.0.1 --port=8787 /home/{user}/wiki/wikipedia_en_all_nopic.zim\n\n# Navidrome (Music DB + Subsonic streaming on port 4533):\n# Point Navidrome's MusicFolder at {vault}/Music; point this app's Music DB to navidrome.db.",
+                        user = user,
+                        vault = vault
+                    );
+                    self.settings_code_block(ui, ctx, "Offline Wiki (Kiwix) & Music Index (Navidrome)", &wiki_srv);
+
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("2. Connect a macOS Laptop / Desktop").strong().size(16.0).color(LCARS_GOLD));
+                    let mac_setup = format!(
+                        "# 1) In Finder press Cmd+K and connect to:\n#    smb://{host}/Home   and   smb://{host}/Vault\n#    (They appear at /Volumes/Home and /Volumes/Vault)\n#\n# 2) Enable passwordless SSH keys to your server:\nssh-copy-id {user}@{host}\n#\n# 3) Tunnel Offline Wiki (8787) and Local AI Ollama (11434) locally:\nssh -fNT -o ServerAliveInterval=30 -L 127.0.0.1:8787:127.0.0.1:8787 -L 127.0.0.1:11434:127.0.0.1:11434 {user}@{host}\n#\n# 4) Open 'Server & Libraries' tab above -> click 'Mac Client -> Home Server' -> Save & Reload All.",
+                        host = host,
+                        user = user
+                    );
+                    self.settings_code_block(ui, ctx, "macOS Finder Mount + Encrypted SSH Tunnel", &mac_setup);
+
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("3. Connect Linux / Windows / Mobile & Tablet Devices").strong().size(16.0).color(LCARS_LAVENDER));
+                    let multi_dev = format!(
+                        "# Linux Client (mount SMB share + open tunnel):\nsudo mkdir -p /mnt/server /mnt/vault\nsudo mount -t cifs //{host}/Home /mnt/server -o username={user},uid=$(id -u),gid=$(id -g)\nsudo mount -t cifs //{host}/Vault /mnt/vault -o username={user},uid=$(id -u),gid=$(id -g)\nssh -fNT -L 127.0.0.1:8787:127.0.0.1:8787 -L 127.0.0.1:11434:127.0.0.1:11434 {user}@{host}\n\n# Windows Client:\n# Map Network Drive -> \\\\{host}\\Vault  (or over Tailscale IP)\n# PowerShell tunnel: ssh -NT -L 127.0.0.1:8787:127.0.0.1:8787 -L 127.0.0.1:11434:127.0.0.1:11434 {user}@{host}\n\n# iOS / Android Phones & Tablets:\n# - Install Tailscale on your phone and sign into the same tailnet.\n# - Browse SMB Vault via iOS Files ('Connect to Server') or Android Material Files.\n# - Stream Navidrome Music with Amperfy / Tempo / Symfonium -> http://<server-tailscale-ip>:4533.",
+                        host = host,
+                        user = user
+                    );
+                    self.settings_code_block(ui, ctx, "Linux, Windows, iOS & Android Client Setup", &multi_dev);
+
+                    ui.add_space(6.0);
+                    egui::Frame::none()
+                        .fill(card_bg)
+                        .stroke(frame_stroke(LCARS_MINT))
+                        .rounding(10.0)
+                        .inner_margin(12.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("4. Security Checklist").strong().size(15.0).color(LCARS_MINT));
+                            ui.label("• Bind Ollama (11434) and Kiwix (8787) to 127.0.0.1 only — access remotely over SSH tunnels or Tailscale.");
+                            ui.label("• Never forward ports on your home router; Tailscale gives encrypted WireGuard peer-to-peer access anywhere.");
+                            ui.label("• Disable SSH password logins once ssh-copy-id works (`PasswordAuthentication no`).");
+                            ui.label("• Keep `~/.config/nexus-desktop/config.json` at `0600` (enforced automatically on Save) and never commit API keys.");
+                        });
                 }
-            });
-
-            ui.add_space(8.0);
-            egui::Frame::none().fill(card_bg).rounding(10.0).inner_margin(12.0).show(ui, |ui| {
-                ui.label(RichText::new("Local Configuration (~/.config/nexus-desktop/config.json)").strong().size(15.0));
-                egui::Grid::new("cfg_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                    ui.label("App Title:");
-                    ui.add(egui::TextEdit::singleline(&mut self.cfg.app_title).desired_width(360.0));
-                    ui.end_row();
-
-                    ui.label("Music DB:");
-                    ui.add(egui::TextEdit::singleline(&mut self.cfg.music_db_path).desired_width(360.0));
-                    ui.end_row();
-
-                    ui.label("Media DB:");
-                    ui.add(egui::TextEdit::singleline(&mut self.cfg.media_db_path).desired_width(360.0));
-                    ui.end_row();
-
-                    ui.label("Thumbs Dir:");
-                    ui.add(egui::TextEdit::singleline(&mut self.cfg.media_thumbs_dir).desired_width(360.0));
-                    ui.end_row();
-
-                    ui.label("Research DB:");
-                    ui.add(egui::TextEdit::singleline(&mut self.cfg.research_db_path).desired_width(360.0));
-                    ui.end_row();
-
-                    ui.label("Vault Root:");
-                    ui.add(egui::TextEdit::singleline(&mut self.cfg.vault_root).desired_width(360.0));
-                    ui.end_row();
-
-                    ui.label("Offline Wiki URL:");
-                    ui.add(egui::TextEdit::singleline(&mut self.cfg.wiki_url).desired_width(360.0));
-                    ui.end_row();
-
-                    ui.label("Wake Word:");
-                    ui.add(egui::TextEdit::singleline(&mut self.cfg.voice.wake_word).desired_width(180.0));
-                    ui.end_row();
-
-                    ui.label("Microphone / Voice:");
-                    if ui
-                        .checkbox(&mut self.cfg.voice.enabled, "Enable Microphone & Voice Control")
-                        .changed()
-                    {
-                        if !self.cfg.voice.enabled {
-                            self.voice.stop();
-                            self.voice_status = "Disabled".to_string();
-                        } else {
-                            self.voice_status = "Idle".to_string();
-                        }
-                    }
-                    ui.end_row();
-                });
-
-                if ui.button("Save & Reload Catalogs").clicked() {
-                    match self.cfg.save() {
-                        Ok(()) => {
-                            self.music = load_music_catalog(&self.cfg);
-                            self.rebuild_music_filter();
-                            self.media_meta = load_media_meta(&self.cfg);
-                            self.media_timeline = self.media_meta.timeline.clone();
-                            self.media_dirty = true;
-                            self.research = load_research_catalog(&self.cfg);
-                            self.vault_dir = PathBuf::from(self.cfg.expand(&self.cfg.vault_root));
-                            self.refresh_vault();
-                            sync_remote_dbs_async(&self.cfg, self.db_sync_done.clone());
-                            self.toast("Saved config and reloaded catalogs");
-                        }
-                        Err(e) => self.toast(e),
-                    }
-                }
-            });
+            }
         });
     }
 }
