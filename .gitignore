@@ -1,0 +1,8 @@
+target/
+Cargo.lock
+*.bak
+*.log
+.DS_Store
+.env
+config.json
+local_config.json

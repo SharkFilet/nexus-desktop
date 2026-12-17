@@ -1,0 +1,38 @@
+{
+  "app_title": "Nexus Desktop",
+  "theme": "dark",
+  "music_db_path": "~/Music/navidrome.db",
+  "media_db_path": "~/.local/share/nexus-media/media.sqlite3",
+  "media_thumbs_dir": "~/.local/share/nexus-media/thumbnails",
+  "research_db_path": "~/.local/share/nexus-research/research.sqlite3",
+  "vault_root": "~/Vault",
+  "path_rewrites": [],
+  "wiki_url": "http://127.0.0.1:8787",
+  "keepawake_status_path": "",
+  "keepawake_force_path": "",
+  "touchscreen_device": "",
+  "apps": [
+    {
+      "id": "terminal",
+      "name": "Terminal",
+      "category": "Creator & Studio",
+      "desc": "Open system terminal",
+      "cmd": ["x-terminal-emulator"]
+    }
+  ],
+  "ai": {
+    "provider": "ollama",
+    "base_url": "http://127.0.0.1:11434",
+    "model": "qwen2.5:0.5b",
+    "api_key": "",
+    "system_prompt": "You are a helpful, concise offline-capable desktop assistant.",
+    "ground_with_wiki": true,
+    "speak_replies": false
+  },
+  "voice": {
+    "enabled": true,
+    "wake_word": "nexus",
+    "helper_cmd": [],
+    "tts_cmd": []
+  }
+}
