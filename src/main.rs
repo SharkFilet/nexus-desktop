@@ -18,7 +18,13 @@ use crate::data::{
 #[cfg(not(target_arch = "wasm32"))]
 use crate::wiki::discover_book;
 #[cfg(not(target_arch = "wasm32"))]
+use crate::audio::AudioPlayer;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::thread;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{Duration, Instant};
 
 #[cfg(not(target_arch = "wasm32"))]
 fn run_self_test(cfg: &AppConfig) -> Result<(), String> {
@@ -78,12 +84,111 @@ fn run_self_test(cfg: &AppConfig) -> Result<(), String> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn run_test_play(cfg: &AppConfig) -> Result<(), String> {
+    let music = load_music_catalog(cfg);
+    if let Some(e) = &music.error {
+        return Err(format!("Music catalog error: {}", e));
+    }
+    let existing: Vec<_> = music
+        .tracks
+        .iter()
+        .filter(|t| Path::new(&t.full_path).exists())
+        .take(2)
+        .collect();
+    let Some(t1) = existing.first().copied() else {
+        return Err("No existing tracks found in music catalog".to_string());
+    };
+    let t2 = existing.get(1).copied().unwrap_or(t1);
+
+    let mut player = AudioPlayer::new();
+    player.set_volume(0.08);
+    player.play(
+        t1.id.clone(),
+        t1.full_path.clone(),
+        t1.title.clone(),
+        t1.artist.clone(),
+        t1.album.clone(),
+        t1.cover_path.clone(),
+        t1.duration_sec,
+        0.0,
+    );
+
+    let mut elapsed1 = 0.0;
+    for _ in 0..10 {
+        thread::sleep(Duration::from_millis(200));
+        let snap = player.snapshot();
+        if let Some(err) = snap.error {
+            return Err(format!("Track 1 playback failed: {}", err));
+        }
+        elapsed1 = snap.elapsed_sec;
+        if elapsed1 >= 0.6 {
+            break;
+        }
+    }
+    if elapsed1 <= 0.3 {
+        return Err(format!(
+            "Track 1 ({}) elapsed stayed at {:.2}s",
+            t1.title, elapsed1
+        ));
+    }
+
+    let t_sw = Instant::now();
+    player.play(
+        t2.id.clone(),
+        t2.full_path.clone(),
+        t2.title.clone(),
+        t2.artist.clone(),
+        t2.album.clone(),
+        t2.cover_path.clone(),
+        t2.duration_sec,
+        0.0,
+    );
+    let switch_ms = t_sw.elapsed().as_millis();
+
+    let mut elapsed2 = 0.0;
+    for _ in 0..8 {
+        thread::sleep(Duration::from_millis(200));
+        let snap = player.snapshot();
+        if let Some(err) = snap.error {
+            return Err(format!("Track 2 playback failed: {}", err));
+        }
+        elapsed2 = snap.elapsed_sec;
+        if elapsed2 >= 0.4 {
+            break;
+        }
+    }
+    if elapsed2 <= 0.2 {
+        return Err(format!(
+            "Track 2 ({}) elapsed stayed at {:.2}s",
+            t2.title, elapsed2
+        ));
+    }
+
+    let t_stop = Instant::now();
+    player.stop();
+    let stop_ms = t_stop.elapsed().as_millis();
+
+    println!(
+        "TEST_PLAY_OK: track1={:?} elapsed1={:.2}s track2={:?} elapsed2={:.2}s switch_ms={} stop_ms={}",
+        t1.title, elapsed1, t2.title, elapsed2, switch_ms, stop_ms
+    );
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result<()> {
     let cfg = AppConfig::load_or_default();
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--self-test") {
         if let Err(e) = run_self_test(&cfg) {
             eprintln!("SELF_TEST_FAILED: {}", e);
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--test-play") {
+        if let Err(e) = run_test_play(&cfg) {
+            eprintln!("TEST_PLAY_FAILED: {}", e);
             std::process::exit(1);
         }
         return Ok(());

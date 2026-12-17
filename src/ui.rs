@@ -612,6 +612,7 @@ pub struct NexusApp {
     shuffle: bool,
     shuffle_seed: u64,
     audio: AudioPlayer,
+    last_audio_error: Option<String>,
     seek_drag: Option<f32>,
     cover_tex: Option<(String, TextureHandle)>,
 
@@ -931,6 +932,7 @@ impl NexusApp {
             shuffle: false,
             shuffle_seed: 1,
             audio: AudioPlayer::new(),
+            last_audio_error: None,
             seek_drag: None,
             cover_tex: None,
             media_meta,
@@ -1641,14 +1643,35 @@ impl NexusApp {
                                                     )
                                                     .truncate(),
                                                 );
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(&snap.artist)
-                                                            .small()
-                                                            .color(LCARS_GOLD),
+                                                if let Some(err) = &snap.error {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(err)
+                                                                .small()
+                                                                .color(LCARS_RED),
+                                                        )
+                                                        .truncate(),
                                                     )
-                                                    .truncate(),
-                                                );
+                                                    .on_hover_text(err);
+                                                } else {
+                                                    let sub = if snap.playing && !snap.paused && snap.elapsed_sec < 0.05 {
+                                                        if snap.artist.is_empty() {
+                                                            "Starting audio...".to_string()
+                                                        } else {
+                                                            format!("{} · Starting audio...", snap.artist)
+                                                        }
+                                                    } else {
+                                                        snap.artist.clone()
+                                                    };
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(sub)
+                                                                .small()
+                                                                .color(LCARS_GOLD),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                }
                                             }
                                         });
                                     },
@@ -1812,9 +1835,6 @@ impl NexusApp {
                                             }
                                         });
                                         ui.label(RichText::new("VOL").small().color(LCARS_ORANGE));
-                                        if let Some(err) = &snap.error {
-                                            ui.label(RichText::new(err).color(LCARS_RED).small());
-                                        }
                                     },
                                 );
                             });
@@ -2051,6 +2071,12 @@ impl eframe::App for NexusApp {
         self.handle_voice_events();
 
         let snap = self.audio.snapshot();
+        if snap.error != self.last_audio_error {
+            self.last_audio_error = snap.error.clone();
+            if let Some(err) = &snap.error {
+                self.toast(format!("Audio error: {}", err));
+            }
+        }
         if snap.finished_naturally {
             self.play_next();
         } else if (snap.playing && !snap.paused) || self.ai_pending.is_some() || self.voice.is_running() {
