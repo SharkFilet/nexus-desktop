@@ -3,6 +3,7 @@ mod audio;
 mod compat;
 mod config;
 mod data;
+mod eq;
 mod theme;
 mod ui;
 mod voice;

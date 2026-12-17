@@ -1,3 +1,4 @@
+use crate::eq::EqConfig;
 use serde::{Deserialize, Serialize};
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs;
@@ -182,6 +183,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub apps: Vec<LauncherApp>,
     #[serde(default)]
+    pub eq: EqConfig,
+    #[serde(default)]
     pub ai: AiConfig,
     #[serde(default)]
     pub voice: VoiceConfig,
@@ -226,6 +229,7 @@ impl Default for AppConfig {
             touchscreen_device: String::new(),
             system_services: default_services(),
             apps: vec![],
+            eq: EqConfig::default(),
             ai: AiConfig::default(),
             voice: VoiceConfig::default(),
         }

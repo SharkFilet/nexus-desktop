@@ -54,6 +54,7 @@
 
 - **Retro Starship Console (`TNG LCARS`) + Dark + Night-Mirror Skins:** Switch skins on the fly — pure `#000000` high-contrast backdrop, bold Okuda-inspired color-coded pill blocks, horizontal segmented telemetry bars, circular transport controls, and touch-friendly targets.
 - **Multi-View Offline Music Player:** Virtualized multi-column table (`# / Title / Artist / Album / Time`), sort by any column, `Songs` / `Artists` / `Albums` / `Playlists` / `Favorites` views, and persistent `Bottom` / `Top` / `Compact` / `Full Screen` dock modes.
+- **10-Band Graphic Equalizer (Native + WASM):** Real-time ISO octave EQ (`32 Hz – 16 kHz`, ±12 dB), preamp, soft peak limiter, live frequency response curve, and 9 built-in presets (including `Dell Speakers`, `Studio Reference`, `Bass Boost`, and `Late Night`) persisted in `config.json`.
 - **Media & Photos Timeline:** Clickable vertical **Year/Month scrubber rail**, collection & media-type filters, throttled smooth thumbnail decoding, and full-size lightbox (`Left` / `Right` / `Esc`).
 - **Vault & Research Reader:** Sandboxed file explorer + full-text SQLite research search with inline Markdown/text/HTML preview.
 - **Offline Wiki (`Kiwix`):** Connects to local or SSH-tunneled `kiwix-serve`, auto-discovers installed `.zim` books, searches articles offline, and sends excerpts straight to AI with one click.

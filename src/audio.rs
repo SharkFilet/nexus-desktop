@@ -1,5 +1,12 @@
+use crate::eq::EqConfig;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::eq::{StereoEqProcessor, EQ_BANDS};
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs::{self, OpenOptions};
+#[cfg(target_os = "macos")]
+use std::fs::File;
+#[cfg(target_os = "macos")]
+use std::io::BufReader;
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::{Read, Write};
 #[cfg(not(target_arch = "wasm32"))]
@@ -50,12 +57,17 @@ struct SharedState {
     stop_flag: AtomicBool,
     paused: AtomicBool,
     volume_bits: AtomicU32,
+    sample_rate_hz: AtomicU32,
     samples_written: AtomicU64,
     seek_offset_sec: f64,
     finished_naturally: AtomicBool,
     exited: AtomicBool,
     error: Mutex<Option<String>>,
     proc_ctrl: Mutex<ProcControl>,
+    eq_enabled: AtomicBool,
+    eq_preamp_bits: AtomicU32,
+    eq_bands_bits: [AtomicU32; EQ_BANDS],
+    eq_version: AtomicU64,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -112,6 +124,7 @@ pub struct AudioPlayer {
     cover_path: Option<String>,
     duration_sec: f64,
     volume: f32,
+    eq: EqConfig,
     shared: Option<Arc<SharedState>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -128,6 +141,7 @@ impl AudioPlayer {
             cover_path: None,
             duration_sec: 0.0,
             volume: 0.85,
+            eq: EqConfig::default(),
             shared: None,
             worker: None,
         }
@@ -141,6 +155,19 @@ impl AudioPlayer {
         self.volume = vol.clamp(0.0, 1.5);
         if let Some(s) = &self.shared {
             s.volume_bits.store(self.volume.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    pub fn set_eq(&mut self, eq: &EqConfig) {
+        self.eq = eq.clone();
+        if let Some(s) = &self.shared {
+            s.eq_enabled.store(eq.enabled, Ordering::Relaxed);
+            s.eq_preamp_bits
+                .store(eq.preamp_db.to_bits(), Ordering::Relaxed);
+            for i in 0..EQ_BANDS {
+                s.eq_bands_bits[i].store(eq.bands[i].to_bits(), Ordering::Relaxed);
+            }
+            s.eq_version.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -168,6 +195,7 @@ impl AudioPlayer {
             stop_flag: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             volume_bits: AtomicU32::new(self.volume.to_bits()),
+            sample_rate_hz: AtomicU32::new(44100),
             samples_written: AtomicU64::new(0),
             seek_offset_sec: start_sec.max(0.0),
             finished_naturally: AtomicBool::new(false),
@@ -178,6 +206,10 @@ impl AudioPlayer {
                 pid1: 0,
                 pid2: 0,
             }),
+            eq_enabled: AtomicBool::new(self.eq.enabled),
+            eq_preamp_bits: AtomicU32::new(self.eq.preamp_db.to_bits()),
+            eq_bands_bits: std::array::from_fn(|i| AtomicU32::new(self.eq.bands[i].to_bits())),
+            eq_version: AtomicU64::new(1),
         });
         log_audio(&format!("play start_sec={:.2} path={}", start_sec.max(0.0), path));
         let s_clone = Arc::clone(&shared);
@@ -265,7 +297,8 @@ impl AudioPlayer {
         match &self.shared {
             Some(s) => {
                 let frames = s.samples_written.load(Ordering::Relaxed);
-                let elapsed = (s.seek_offset_sec + (frames as f64 / 44100.0)).min(
+                let sr = s.sample_rate_hz.load(Ordering::Relaxed).max(8000) as f64;
+                let elapsed = (s.seek_offset_sec + (frames as f64 / sr)).min(
                     if self.duration_sec > 0.0 {
                         self.duration_sec
                     } else {
@@ -392,8 +425,175 @@ fn clear_child_pids(shared: &SharedState) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn sync_dsp_from_shared(shared: &SharedState, dsp: &mut StereoEqProcessor, last_ver: &mut u64) {
+    let ver = shared.eq_version.load(Ordering::Acquire);
+    if ver == *last_ver {
+        return;
+    }
+    let enabled = shared.eq_enabled.load(Ordering::Relaxed);
+    let preamp = f32::from_bits(shared.eq_preamp_bits.load(Ordering::Relaxed));
+    let mut bands = [0.0_f32; EQ_BANDS];
+    for i in 0..EQ_BANDS {
+        bands[i] = f32::from_bits(shared.eq_bands_bits[i].load(Ordering::Relaxed));
+    }
+    dsp.update(enabled, preamp, &bands);
+    *last_ver = ver;
+}
+
 #[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
-fn stream_audio(path: String, _start_sec: f64, shared: Arc<SharedState>) {
+struct EqRodioSource<S> {
+    inner: S,
+    channels: u16,
+    sample_rate: u32,
+    dsp: StereoEqProcessor,
+    shared: Arc<SharedState>,
+    last_ver: u64,
+    frame_buf: [f32; 8],
+    frame_len: usize,
+    frame_pos: usize,
+}
+
+#[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
+impl<S> EqRodioSource<S>
+where
+    S: rodio::Source<Item = f32>,
+{
+    fn new(inner: S, shared: Arc<SharedState>) -> Self {
+        let channels = inner.channels().max(1);
+        let sample_rate = inner.sample_rate().max(8000);
+        shared.sample_rate_hz.store(sample_rate, Ordering::Relaxed);
+        let mut dsp = StereoEqProcessor::new(sample_rate as f32);
+        let mut last_ver = u64::MAX;
+        sync_dsp_from_shared(&shared, &mut dsp, &mut last_ver);
+        Self {
+            inner,
+            channels,
+            sample_rate,
+            dsp,
+            shared,
+            last_ver,
+            frame_buf: [0.0; 8],
+            frame_len: 0,
+            frame_pos: 0,
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
+impl<S> Iterator for EqRodioSource<S>
+where
+    S: rodio::Source<Item = f32>,
+{
+    type Item = f32;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.shared.stop_flag.load(Ordering::Relaxed) {
+            return None;
+        }
+        if self.frame_pos < self.frame_len {
+            let s = self.frame_buf[self.frame_pos];
+            self.frame_pos += 1;
+            return Some(s);
+        }
+
+        let ch = (self.channels as usize).min(self.frame_buf.len()).max(1);
+        for i in 0..ch {
+            self.frame_buf[i] = self.inner.next()?;
+        }
+        sync_dsp_from_shared(&self.shared, &mut self.dsp, &mut self.last_ver);
+        let vol = f32::from_bits(self.shared.volume_bits.load(Ordering::Relaxed)).clamp(0.0, 1.5);
+
+        if ch == 1 {
+            let (l, _) = self.dsp.process_frame(self.frame_buf[0], self.frame_buf[0]);
+            self.frame_buf[0] = (l * vol).clamp(-1.0, 1.0);
+        } else {
+            let (l, r) = self.dsp.process_frame(self.frame_buf[0], self.frame_buf[1]);
+            self.frame_buf[0] = (l * vol).clamp(-1.0, 1.0);
+            self.frame_buf[1] = (r * vol).clamp(-1.0, 1.0);
+            for i in 2..ch {
+                self.frame_buf[i] = (self.frame_buf[i] * vol).clamp(-1.0, 1.0);
+            }
+        }
+        self.shared.samples_written.fetch_add(1, Ordering::Relaxed);
+        self.frame_len = ch;
+        self.frame_pos = 1;
+        Some(self.frame_buf[0])
+    }
+}
+
+#[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
+impl<S> rodio::Source for EqRodioSource<S>
+where
+    S: rodio::Source<Item = f32>,
+{
+    fn current_frame_len(&self) -> Option<usize> {
+        self.inner.current_frame_len()
+    }
+
+    fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+}
+
+#[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
+fn stream_audio(path: String, start_sec: f64, shared: Arc<SharedState>) {
+    use rodio::Source;
+
+    if let Ok((_stream, handle)) = rodio::OutputStream::try_default() {
+        if let Ok(sink) = rodio::Sink::try_new(&handle) {
+            if let Ok(file) = File::open(&path) {
+                if let Ok(mut decoder) = rodio::Decoder::new(BufReader::new(file)) {
+                    if start_sec > 0.25 {
+                        let _ = decoder.try_seek(Duration::from_secs_f64(start_sec));
+                    }
+                    let eq_src = EqRodioSource::new(decoder.convert_samples::<f32>(), Arc::clone(&shared));
+                    sink.append(eq_src);
+                    sink.play();
+
+                    let _exit_guard = ExitGuard(Arc::clone(&shared));
+                    let mut was_paused = false;
+                    loop {
+                        if shared.stop_flag.load(Ordering::Relaxed) {
+                            sink.stop();
+                            return;
+                        }
+                        let want_paused = shared.paused.load(Ordering::Relaxed);
+                        if want_paused != was_paused {
+                            if want_paused {
+                                sink.pause();
+                            } else {
+                                sink.play();
+                            }
+                            was_paused = want_paused;
+                        }
+                        if sink.empty() {
+                            if !shared.stop_flag.load(Ordering::Relaxed) {
+                                log_audio("eof rodio");
+                                shared.finished_naturally.store(true, Ordering::Relaxed);
+                            }
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(60));
+                    }
+                }
+            }
+        }
+    }
+
+    stream_audio_afplay(path, shared);
+}
+
+#[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
+fn stream_audio_afplay(path: String, shared: Arc<SharedState>) {
     let _exit_guard = ExitGuard(Arc::clone(&shared));
     let vol = f32::from_bits(shared.volume_bits.load(Ordering::Relaxed)).clamp(0.0, 1.5);
     let mut child = match Command::new("/usr/bin/afplay")
@@ -457,9 +657,9 @@ fn stream_audio(path: String, _start_sec: f64, shared: Arc<SharedState>) {
 #[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
 pub fn self_test_backend() -> Result<String, String> {
     if Path::new("/usr/bin/afplay").is_file() {
-        Ok("afplay".to_string())
+        Ok("rodio+afplay".to_string())
     } else {
-        Err("/usr/bin/afplay not found".to_string())
+        Ok("rodio".to_string())
     }
 }
 
@@ -622,6 +822,8 @@ fn stream_audio(path: String, start_sec: f64, shared: Arc<SharedState>) {
         };
 
         let mut buf = vec![0u8; 8192];
+        let mut dsp = StereoEqProcessor::new(44100.0);
+        let mut eq_ver = u64::MAX;
         let mut carry = [0u8; 4];
         let mut carry_len = 0usize;
         let mut natural_eof = false;
@@ -662,17 +864,9 @@ fn stream_audio(path: String, start_sec: f64, shared: Arc<SharedState>) {
                     if even == 0 {
                         continue;
                     }
-                    let vol = f32::from_bits(shared.volume_bits.load(Ordering::Relaxed));
-                    if (vol - 1.0).abs() > 0.01 {
-                        for chunk in buf[..even].chunks_exact_mut(2) {
-                            let s = i16::from_le_bytes([chunk[0], chunk[1]]) as f32;
-                            let scaled =
-                                (s * vol).clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-                            let bytes = scaled.to_le_bytes();
-                            chunk[0] = bytes[0];
-                            chunk[1] = bytes[1];
-                        }
-                    }
+                    sync_dsp_from_shared(&shared, &mut dsp, &mut eq_ver);
+                    let vol = f32::from_bits(shared.volume_bits.load(Ordering::Relaxed)).clamp(0.0, 1.5);
+                    dsp.process_i16_interleaved(&mut buf[..even], vol);
                     if let Err(e) = pw_in.write_all(&buf[..even]) {
                         write_err = Some(e);
                         break;
@@ -850,6 +1044,22 @@ extern "C" {
     #[wasm_bindgen(js_namespace = nexusDemoAudio, js_name = setVolume)]
     fn demo_audio_set_volume(volume: f32);
 
+    #[wasm_bindgen(js_namespace = nexusDemoAudio, js_name = setEq)]
+    fn demo_audio_set_eq(
+        enabled: bool,
+        preamp_db: f32,
+        b0: f32,
+        b1: f32,
+        b2: f32,
+        b3: f32,
+        b4: f32,
+        b5: f32,
+        b6: f32,
+        b7: f32,
+        b8: f32,
+        b9: f32,
+    );
+
     #[wasm_bindgen(js_namespace = nexusDemoAudio, js_name = stop)]
     fn demo_audio_stop();
 }
@@ -863,6 +1073,7 @@ pub struct AudioPlayer {
     cover_path: Option<String>,
     duration_sec: f64,
     volume: f32,
+    eq: EqConfig,
     playing: bool,
     paused: bool,
     base_elapsed: f64,
@@ -880,6 +1091,7 @@ impl AudioPlayer {
             cover_path: None,
             duration_sec: 0.0,
             volume: 0.85,
+            eq: EqConfig::default(),
             playing: false,
             paused: false,
             base_elapsed: 0.0,
@@ -894,6 +1106,24 @@ impl AudioPlayer {
     pub fn set_volume(&mut self, vol: f32) {
         self.volume = vol.clamp(0.0, 1.5);
         demo_audio_set_volume(self.volume);
+    }
+
+    pub fn set_eq(&mut self, eq: &EqConfig) {
+        self.eq = eq.clone();
+        demo_audio_set_eq(
+            eq.enabled,
+            eq.preamp_db,
+            eq.bands[0],
+            eq.bands[1],
+            eq.bands[2],
+            eq.bands[3],
+            eq.bands[4],
+            eq.bands[5],
+            eq.bands[6],
+            eq.bands[7],
+            eq.bands[8],
+            eq.bands[9],
+        );
     }
 
     pub fn play(
@@ -923,6 +1153,8 @@ impl AudioPlayer {
         self.base_elapsed = start_sec.max(0.0);
         self.started_at = Some(Instant::now());
         demo_audio_play(track_idx, self.volume);
+        let eq = self.eq.clone();
+        self.set_eq(&eq);
     }
 
     fn current_elapsed(&self) -> f64 {

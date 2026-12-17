@@ -10,6 +10,9 @@ use crate::data::{
     MusicTrack, ResearchCatalog, ResearchDoc, ResearchPassage, SystemHealth, TimelineMonth,
     VaultEntry,
 };
+use crate::eq::{
+    EqConfig, StereoEqProcessor, EQ_BANDS, EQ_LABELS, EQ_MAX_DB, EQ_MIN_DB, EQ_PRESETS,
+};
 use crate::theme::{
     ThemeMode, LCARS_CARD, LCARS_CREAM, LCARS_GOLD, LCARS_ICE, LCARS_LAVENDER, LCARS_MINT,
     LCARS_ORANGE, LCARS_PEACH, LCARS_PERIWINKLE, LCARS_RED, LCARS_VOID,
@@ -594,6 +597,7 @@ pub struct NexusApp {
     fullscreen: bool,
     maximized: bool,
     now_playing_full: bool,
+    show_eq: bool,
     status_toast: Option<(String, Instant)>,
 
     // Music
@@ -916,6 +920,7 @@ impl NexusApp {
             fullscreen: start_fullscreen,
             maximized: false,
             now_playing_full: false,
+            show_eq: false,
             status_toast: None,
             music,
             music_view: MusicViewMode::Songs,
@@ -998,6 +1003,7 @@ impl NexusApp {
             screenshot_runner,
         };
         app.rebuild_music_filter();
+        app.audio.set_eq(&app.cfg.eq);
         if app.screenshot_runner.is_none() {
             app.refresh_media_query();
             sync_remote_dbs_async(&app.cfg, app.db_sync_done.clone());
@@ -1007,6 +1013,316 @@ impl NexusApp {
 
     fn toast(&mut self, msg: impl Into<String>) {
         self.status_toast = Some((msg.into(), Instant::now()));
+    }
+
+    fn apply_eq(&mut self, persist: bool) {
+        self.audio.set_eq(&self.cfg.eq);
+        if persist {
+            let _ = self.cfg.save();
+        }
+    }
+
+    fn render_eq_window(&mut self, ctx: &egui::Context) {
+        if !self.show_eq {
+            return;
+        }
+        let is_lcars = self.theme == ThemeMode::TngLcars;
+        let accent = self.theme.accent();
+        let card_bg = self.theme.card_bg();
+
+        let mut open = self.show_eq;
+        let frame = if is_lcars {
+            egui::Frame::window(&ctx.style())
+                .fill(LCARS_VOID)
+                .stroke(Stroke::new(2.0_f32, LCARS_ORANGE))
+                .rounding(Rounding::same(16.0))
+                .inner_margin(Margin::same(14.0))
+        } else {
+            egui::Frame::window(&ctx.style())
+                .fill(card_bg)
+                .stroke(Stroke::new(1.0_f32, accent))
+                .rounding(Rounding::same(12.0))
+                .inner_margin(Margin::same(14.0))
+        };
+
+        egui::Window::new(if is_lcars {
+            "10-BAND EQUALIZER · LCARS DSP"
+        } else {
+            "10-Band Equalizer"
+        })
+        .open(&mut open)
+        .resizable(false)
+        .collapsible(false)
+        .default_width(720.0)
+        .frame(frame)
+        .show(ctx, |ui| {
+            // Header controls: status + bypass + reset
+            ui.horizontal_wrapped(|ui| {
+                let status_txt = if self.cfg.eq.enabled {
+                    format!("ACTIVE · {}", self.cfg.eq.preset)
+                } else {
+                    format!("BYPASSED · {}", self.cfg.eq.preset)
+                };
+                ui.label(
+                    RichText::new(status_txt)
+                        .strong()
+                        .color(if is_lcars { LCARS_ICE } else { accent }),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let reset_clicked = if is_lcars {
+                        lcars_pill_btn(
+                            ui,
+                            "RESET FLAT",
+                            LCARS_LAVENDER,
+                            Color32::BLACK,
+                            None,
+                            24.0,
+                            10.5,
+                        )
+                        .clicked()
+                    } else {
+                        ui.button("Reset Flat").clicked()
+                    };
+                    if reset_clicked {
+                        self.cfg.eq.reset_flat();
+                        self.apply_eq(true);
+                    }
+
+                    let power_lbl = if self.cfg.eq.enabled {
+                        if is_lcars { "EQ: ON" } else { "EQ On" }
+                    } else if is_lcars {
+                        "BYPASS"
+                    } else {
+                        "Bypass"
+                    };
+                    let power_clicked = if is_lcars {
+                        lcars_pill_btn(
+                            ui,
+                            power_lbl,
+                            if self.cfg.eq.enabled { LCARS_ORANGE } else { LCARS_CARD },
+                            if self.cfg.eq.enabled { Color32::BLACK } else { LCARS_GOLD },
+                            Some(LCARS_ORANGE),
+                            24.0,
+                            10.5,
+                        )
+                        .clicked()
+                    } else {
+                        ui.selectable_label(self.cfg.eq.enabled, power_lbl).clicked()
+                    };
+                    if power_clicked {
+                        self.cfg.eq.enabled = !self.cfg.eq.enabled;
+                        self.apply_eq(true);
+                    }
+                });
+            });
+
+            ui.add_space(6.0);
+
+            // Preset selector row
+            ui.horizontal_wrapped(|ui| {
+                for (idx, preset) in EQ_PRESETS.iter().enumerate() {
+                    let active = self.cfg.eq.preset == preset.name;
+                    let lcars_col = if idx % 2 == 0 { LCARS_PEACH } else { LCARS_LAVENDER };
+                    let clicked = if is_lcars {
+                        lcars_pill_btn(
+                            ui,
+                            &preset.name.to_uppercase(),
+                            if active { LCARS_GOLD } else { lcars_col },
+                            Color32::BLACK,
+                            if active { Some(LCARS_CREAM) } else { None },
+                            23.0,
+                            10.0,
+                        )
+                        .clicked()
+                    } else {
+                        ui.selectable_label(active, preset.name).clicked()
+                    };
+                    if clicked {
+                        self.cfg.eq.apply_preset(preset.name);
+                        self.apply_eq(true);
+                    }
+                }
+            });
+
+            ui.add_space(8.0);
+
+            // Frequency response curve display
+            let plot_w = ui.available_width().max(320.0);
+            let (plot_rect, _) = ui.allocate_exact_size(Vec2::new(plot_w, 102.0), Sense::hover());
+            let painter = ui.painter();
+            painter.rect_filled(
+                plot_rect,
+                Rounding::same(8.0),
+                if is_lcars { LCARS_VOID } else { Color32::from_rgb(9, 17, 27) },
+            );
+            painter.rect_stroke(
+                plot_rect,
+                Rounding::same(8.0),
+                Stroke::new(
+                    1.2_f32,
+                    if is_lcars { LCARS_PEACH } else { Color32::from_rgb(35, 58, 82) },
+                ),
+            );
+
+            let pad_x = 12.0_f32;
+            let pad_y = 10.0_f32;
+            let inner = plot_rect.shrink2(Vec2::new(pad_x, pad_y));
+            let y_for_db = |db: f32| -> f32 {
+                inner.top() + ((15.0 - db.clamp(-15.0, 15.0)) / 30.0) * inner.height()
+            };
+
+            for db in [12.0_f32, 6.0, 0.0, -6.0, -12.0] {
+                let y = y_for_db(db);
+                let col = if db.abs() < 0.01 {
+                    if is_lcars {
+                        Color32::from_rgba_unmultiplied(255, 204, 102, 110)
+                    } else {
+                        Color32::from_rgba_unmultiplied(142, 169, 196, 110)
+                    }
+                } else {
+                    Color32::from_rgba_unmultiplied(142, 169, 196, 36)
+                };
+                painter.line_segment([Pos2::new(inner.left(), y), Pos2::new(inner.right(), y)], Stroke::new(1.0_f32, col));
+            }
+
+            let min_log = 20.0_f32.log10();
+            let max_log = 20000.0_f32.log10();
+            let steps = 64usize;
+            let mut pts = Vec::with_capacity(steps + 1);
+            for s in 0..=steps {
+                let t = s as f32 / steps as f32;
+                let freq = 10.0_f32.powf(min_log + (max_log - min_log) * t);
+                let db = StereoEqProcessor::curve_db(
+                    self.cfg.eq.enabled,
+                    self.cfg.eq.preamp_db,
+                    &self.cfg.eq.bands,
+                    freq,
+                    44100.0,
+                );
+                let x = inner.left() + t * inner.width();
+                let y = y_for_db(db);
+                pts.push(Pos2::new(x, y));
+            }
+            let curve_col = if !self.cfg.eq.enabled {
+                Color32::from_rgb(120, 130, 145)
+            } else if is_lcars {
+                LCARS_GOLD
+            } else {
+                accent
+            };
+            painter.add(egui::Shape::line(pts, Stroke::new(2.2_f32, curve_col)));
+
+            ui.add_space(8.0);
+
+            // 11 vertical sliders: Preamp + 10 ISO bands
+            let mut live_changed = false;
+            let mut persist_now = false;
+            ui.columns(EQ_BANDS + 1, |cols| {
+                // Preamp column
+                cols[0].vertical_centered(|ui| {
+                    let pre_txt = if self.cfg.eq.preamp_db > 0.05 {
+                        format!("{:+.1}", self.cfg.eq.preamp_db)
+                    } else {
+                        format!("{:.1}", self.cfg.eq.preamp_db)
+                    };
+                    ui.label(
+                        RichText::new(pre_txt)
+                            .small()
+                            .color(if is_lcars { LCARS_GOLD } else { accent }),
+                    );
+                    ui.scope(|ui| {
+                        ui.style_mut().spacing.slider_width = 140.0;
+                        let resp = ui.add(
+                            egui::Slider::new(&mut self.cfg.eq.preamp_db, EQ_MIN_DB..=EQ_MAX_DB)
+                                .vertical()
+                                .step_by(0.5)
+                                .show_value(false),
+                        );
+                        if resp.double_clicked() {
+                            self.cfg.eq.preamp_db = 0.0;
+                            self.cfg.eq.preset = "Custom".to_string();
+                            live_changed = true;
+                            persist_now = true;
+                        } else if resp.changed() {
+                            self.cfg.eq.preamp_db = EqConfig::clamp_db(self.cfg.eq.preamp_db);
+                            self.cfg.eq.preset = "Custom".to_string();
+                            self.cfg.eq.enabled = true;
+                            live_changed = true;
+                        }
+                        if resp.drag_stopped() {
+                            persist_now = true;
+                        }
+                    });
+                    ui.label(
+                        RichText::new("PRE")
+                            .strong()
+                            .small()
+                            .color(if is_lcars { LCARS_ORANGE } else { Color32::LIGHT_GRAY }),
+                    );
+                });
+
+                for i in 0..EQ_BANDS {
+                    cols[i + 1].vertical_centered(|ui| {
+                        let val = self.cfg.eq.bands[i];
+                        let val_txt = if val > 0.05 {
+                            format!("{:+.1}", val)
+                        } else {
+                            format!("{:.1}", val)
+                        };
+                        ui.label(
+                            RichText::new(val_txt)
+                                .small()
+                                .color(if is_lcars { LCARS_GOLD } else { accent }),
+                        );
+                        ui.scope(|ui| {
+                            ui.style_mut().spacing.slider_width = 140.0;
+                            let resp = ui.add(
+                                egui::Slider::new(
+                                    &mut self.cfg.eq.bands[i],
+                                    EQ_MIN_DB..=EQ_MAX_DB,
+                                )
+                                .vertical()
+                                .step_by(0.5)
+                                .show_value(false),
+                            );
+                            if resp.double_clicked() {
+                                self.cfg.eq.bands[i] = 0.0;
+                                self.cfg.eq.preset = "Custom".to_string();
+                                live_changed = true;
+                                persist_now = true;
+                            } else if resp.changed() {
+                                self.cfg.eq.bands[i] = EqConfig::clamp_db(self.cfg.eq.bands[i]);
+                                self.cfg.eq.preset = "Custom".to_string();
+                                self.cfg.eq.enabled = true;
+                                live_changed = true;
+                            }
+                            if resp.drag_stopped() {
+                                persist_now = true;
+                            }
+                        });
+                        ui.label(
+                            RichText::new(EQ_LABELS[i])
+                                .strong()
+                                .small()
+                                .color(if is_lcars { LCARS_ICE } else { Color32::GRAY }),
+                        );
+                    });
+                }
+            });
+
+            if live_changed || persist_now {
+                self.apply_eq(persist_now);
+            }
+
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("ISO 10-band octave EQ (±12 dB) with soft peak limiter · Double-click any fader to reset")
+                    .small()
+                    .color(if is_lcars { LCARS_PEACH } else { Color32::GRAY }),
+            );
+        });
+
+        self.show_eq = open;
     }
 
     fn rebuild_music_filter(&mut self) {
@@ -1541,6 +1857,20 @@ impl NexusApp {
                                     {
                                         app.now_playing_full = true;
                                     }
+                                    if lcars_pill_btn(
+                                        ui,
+                                        if app.cfg.eq.enabled { "EQ ON" } else { "EQ" },
+                                        if app.cfg.eq.enabled { LCARS_GOLD } else { LCARS_PERIWINKLE },
+                                        Color32::BLACK,
+                                        if app.show_eq { Some(LCARS_CREAM) } else { None },
+                                        22.0,
+                                        9.5,
+                                    )
+                                    .on_hover_text("10-Band Audio Equalizer")
+                                    .clicked()
+                                    {
+                                        app.show_eq = !app.show_eq;
+                                    }
                                     if lcars_pill_btn(ui, "BTM", LCARS_PEACH, Color32::BLACK, None, 22.0, 9.5)
                                         .on_hover_text("Dock full bar at Bottom")
                                         .clicked()
@@ -1586,9 +1916,9 @@ impl NexusApp {
                         .inner_margin(Margin::symmetric(12.0, 4.0))
                         .show(ui, |ui| {
                             let total_w = ui.available_width().max(640.0);
-                            let left_w = (total_w * 0.24).clamp(180.0, 270.0);
-                            let right_w = (total_w * 0.28).clamp(210.0, 310.0);
-                            let center_w = (total_w - left_w - right_w - 16.0).max(250.0);
+                            let left_w = (total_w * 0.23).clamp(170.0, 260.0);
+                            let right_w = (total_w * 0.31).clamp(255.0, 360.0);
+                            let center_w = (total_w - left_w - right_w - 16.0).max(240.0);
 
                             ui.horizontal(|ui| {
                                 // Left: mini art badge + track title
@@ -1824,6 +2154,20 @@ impl NexusApp {
                                         {
                                             app.apply_player_mode(PlayerDockMode::Compact);
                                         }
+                                        if lcars_pill_btn(
+                                            ui,
+                                            if app.cfg.eq.enabled { "EQ ON" } else { "EQ" },
+                                            if app.cfg.eq.enabled { LCARS_GOLD } else { LCARS_PERIWINKLE },
+                                            Color32::BLACK,
+                                            if app.show_eq { Some(LCARS_CREAM) } else { None },
+                                            22.0,
+                                            9.5,
+                                        )
+                                        .on_hover_text("10-Band Audio Equalizer")
+                                        .clicked()
+                                        {
+                                            app.show_eq = !app.show_eq;
+                                        }
                                         ui.scope(|ui| {
                                             ui.style_mut().spacing.slider_width = 90.0;
                                             let mut vol = (app.audio.volume() * 100.0).round() as i32;
@@ -1925,6 +2269,16 @@ impl NexusApp {
                                 PlayerDockMode::Compact
                             };
                             app.apply_player_mode(next);
+                        }
+                        if ui
+                            .selectable_label(
+                                app.show_eq || app.cfg.eq.enabled,
+                                if app.cfg.eq.enabled { "EQ On" } else { "EQ" },
+                            )
+                            .on_hover_text("10-Band Audio Equalizer")
+                            .clicked()
+                        {
+                            app.show_eq = !app.show_eq;
                         }
                         let mut vol = (app.audio.volume() * 100.0).round() as i32;
                         ui.scope(|ui| {
@@ -2278,6 +2632,7 @@ impl eframe::App for NexusApp {
                     }
                 });
             });
+            self.render_eq_window(ctx);
             return;
         }
 
@@ -2639,6 +2994,8 @@ impl eframe::App for NexusApp {
                 Tab::System => self.render_system(ui, ctx),
             }
         });
+
+        self.render_eq_window(ctx);
 
         // Photo Lightbox Modal with Prev / Next / Keyboard Nav
         if let Some(cur_idx) = self.lightbox_idx {
@@ -3275,6 +3632,29 @@ impl NexusApp {
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if is_lcars {
+                    if lcars_pill_btn(
+                        ui,
+                        if self.cfg.eq.enabled { "EQ ON" } else { "EQ" },
+                        if self.cfg.eq.enabled { LCARS_GOLD } else { LCARS_PERIWINKLE },
+                        Color32::BLACK,
+                        if self.show_eq { Some(LCARS_CREAM) } else { None },
+                        24.0,
+                        10.0,
+                    )
+                    .clicked()
+                    {
+                        self.show_eq = !self.show_eq;
+                    }
+                } else if ui
+                    .selectable_label(
+                        self.show_eq || self.cfg.eq.enabled,
+                        if self.cfg.eq.enabled { "EQ On" } else { "EQ" },
+                    )
+                    .clicked()
+                {
+                    self.show_eq = !self.show_eq;
+                }
                 if ui.button("Full Screen").clicked() {
                     self.now_playing_full = true;
                 }

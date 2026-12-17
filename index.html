@@ -53,6 +53,9 @@
       let ctx = null;
       let master = null;
       let filter = null;
+      let preampNode = null;
+      let eqNodes = [];
+      let limiter = null;
       let padOsc = null;
       let padSub = null;
       let padGain = null;
@@ -62,6 +65,21 @@
       let curTrack = 0;
       let isPlaying = false;
       let isPaused = false;
+      const EQ_FREQS = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+      let eqState = { enabled: false, preampDb: 0, bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+
+      const dbToGain = (db) => Math.pow(10, db / 20);
+
+      function applyEqNodes() {
+        if (!ctx || !preampNode || eqNodes.length !== EQ_FREQS.length) return;
+        const now = ctx.currentTime;
+        const pre = eqState.enabled ? dbToGain(eqState.preampDb) : 1.0;
+        preampNode.gain.setTargetAtTime(pre, now, 0.015);
+        for (let i = 0; i < EQ_FREQS.length; i += 1) {
+          const g = eqState.enabled ? (eqState.bands[i] || 0) : 0;
+          eqNodes[i].gain.setTargetAtTime(g, now, 0.015);
+        }
+      }
 
       const presets = [
         { root: 48, scale: [0, 7, 12, 14, 19, 12], bpm: 92, wave: "triangle" }, // 1 Orbital Horizon
@@ -89,10 +107,41 @@
           filter.type = "lowpass";
           filter.frequency.value = 1550;
           filter.Q.value = 0.7;
+          preampNode = ctx.createGain();
+          preampNode.gain.value = 1.0;
+          eqNodes = EQ_FREQS.map((freq, idx) => {
+            const node = ctx.createBiquadFilter();
+            node.frequency.value = freq;
+            if (idx === 0) {
+              node.type = "lowshelf";
+            } else if (idx === EQ_FREQS.length - 1) {
+              node.type = "highshelf";
+            } else {
+              node.type = "peaking";
+              node.Q.value = 1.41;
+            }
+            node.gain.value = 0;
+            return node;
+          });
+          limiter = ctx.createDynamicsCompressor();
+          limiter.threshold.value = -1.5;
+          limiter.knee.value = 6;
+          limiter.ratio.value = 12;
+          limiter.attack.value = 0.003;
+          limiter.release.value = 0.15;
           master = ctx.createGain();
           master.gain.value = 0;
-          filter.connect(master);
+          let chain = filter;
+          chain.connect(preampNode);
+          chain = preampNode;
+          for (const node of eqNodes) {
+            chain.connect(node);
+            chain = node;
+          }
+          chain.connect(limiter);
+          limiter.connect(master);
           master.connect(ctx.destination);
+          applyEqNodes();
         }
         if (ctx.state === "suspended") {
           ctx.resume().catch(() => {});
@@ -200,6 +249,15 @@
           if (ctx && master && isPlaying && !isPaused) {
             master.gain.setTargetAtTime(curVol * 0.22, ctx.currentTime, 0.03);
           }
+        },
+
+        setEq(enabled, preampDb, b0, b1, b2, b3, b4, b5, b6, b7, b8, b9) {
+          eqState = {
+            enabled: !!enabled,
+            preampDb: Number(preampDb) || 0,
+            bands: [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9].map((v) => Number(v) || 0),
+          };
+          applyEqNodes();
         },
 
         stop() {
