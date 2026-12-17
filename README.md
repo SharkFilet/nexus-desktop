@@ -3,6 +3,7 @@
 **A fast, native Rust cockpit for your self-hosted music, photo timelines, files, offline Wikipedia, and local AI — featuring an unofficial *Starship Console (90s LCARS-Inspired)* retro theme, Dark mode, and Night-Mirror mode.**
 
 [![Live Browser Preview](https://img.shields.io/badge/Live_Demo-GitHub_Pages_(WASM)-ff9900?style=flat-square)](https://sharkfilet.github.io/nexus-desktop/)
+[![Container Package](https://img.shields.io/badge/GitHub_Packages-ghcr.io%2Fsharkfilet%2Fnexus--desktop-24292e?style=flat-square&logo=docker)](https://github.com/SharkFilet/nexus-desktop/pkgs/container/nexus-desktop)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](./LICENSE)
 [![Built with Rust](https://img.shields.io/badge/Built_with-Rust_%2B_egui-orange.svg?style=flat-square)](#quick-start)
 [![Platforms](https://img.shields.io/badge/Native_Desktop-Linux_%7C_macOS-lightgrey.svg?style=flat-square)](#quick-start)
@@ -96,6 +97,12 @@ rustup target add wasm32-unknown-unknown
 cargo install trunk
 trunk serve --open
 ```
+
+### 2b. Run via Docker / GitHub Packages
+```bash
+docker run --rm -p 8080:80 ghcr.io/sharkfilet/nexus-desktop:latest
+```
+Then open `http://localhost:8080` in your browser (`linux/amd64` and `linux/arm64` images published automatically to [GitHub Packages](https://github.com/SharkFilet/nexus-desktop/pkgs/container/nexus-desktop)).
 
 ### 3. Configure & Run Native Binary
 ```bash
