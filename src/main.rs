@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 
 #[cfg(not(target_arch = "wasm32"))]
 fn run_self_test(cfg: &AppConfig) -> Result<(), String> {
+    let audio_backend = crate::audio::self_test_backend()?;
     let music = load_music_catalog(cfg);
     if let Some(e) = &music.error {
         return Err(format!("Music check failed: {}", e));
@@ -59,8 +60,9 @@ fn run_self_test(cfg: &AppConfig) -> Result<(), String> {
     let wiki_book = discover_book(&cfg.wiki_url).unwrap_or_else(|_| "unavailable".to_string());
 
     println!(
-        "SELF_TEST_OK: title={} music_tracks={} libraries={} playlists={} media_assets={} timeline_months={} research_docs={} passages={} vault_entries={} wiki_book={} keepawake_inhibited={}",
+        "SELF_TEST_OK: title={} audio={} music_tracks={} libraries={} playlists={} media_assets={} timeline_months={} research_docs={} passages={} vault_entries={} wiki_book={} keepawake_inhibited={}",
         cfg.app_title,
+        audio_backend,
         music.tracks.len(),
         music.libraries.len(),
         music.playlists.len(),

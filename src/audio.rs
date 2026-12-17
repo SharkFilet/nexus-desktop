@@ -1,5 +1,11 @@
 #[cfg(not(target_arch = "wasm32"))]
-use std::process::{Child, Command, Stdio};
+use std::io::Read;
+#[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+use std::io::Write;
+#[cfg(target_os = "macos")]
+use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
+use std::process::{Child, ChildStderr, Command, Stdio};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
@@ -9,8 +15,6 @@ use std::thread::{self, JoinHandle};
 
 #[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
-#[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
-use std::io::{Read, Write};
 #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
 use std::time::Duration;
 
@@ -42,9 +46,22 @@ struct SharedState {
     samples_written: AtomicU64,
     seek_offset_sec: f64,
     finished_naturally: AtomicBool,
+    exited: AtomicBool,
     error: Mutex<Option<String>>,
     pid1: AtomicU32,
     pid2: AtomicU32,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct ExitGuard(Arc<SharedState>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ExitGuard {
+    fn drop(&mut self) {
+        self.0.exited.store(true, Ordering::Relaxed);
+        self.0.pid1.store(0, Ordering::Relaxed);
+        self.0.pid2.store(0, Ordering::Relaxed);
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -116,6 +133,7 @@ impl AudioPlayer {
             samples_written: AtomicU64::new(0),
             seek_offset_sec: start_sec.max(0.0),
             finished_naturally: AtomicBool::new(false),
+            exited: AtomicBool::new(false),
             error: Mutex::new(None),
             pid1: AtomicU32::new(0),
             pid2: AtomicU32::new(0),
@@ -201,6 +219,7 @@ impl AudioPlayer {
                     },
                 );
                 let finished = s.finished_naturally.load(Ordering::Relaxed);
+                let exited = s.exited.load(Ordering::Relaxed);
                 let paused = s.paused.load(Ordering::Relaxed);
                 let err = s.error.lock().ok().and_then(|g| g.clone());
                 AudioSnapshot {
@@ -211,7 +230,7 @@ impl AudioPlayer {
                     cover_path: self.cover_path.clone(),
                     duration_sec: self.duration_sec,
                     elapsed_sec: elapsed,
-                    playing: !finished && err.is_none(),
+                    playing: !finished && !exited && err.is_none(),
                     paused,
                     finished_naturally: finished,
                     error: err,
@@ -258,8 +277,36 @@ fn cleanup_child(child: &mut Child) {
     let _ = child.wait();
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn read_stderr_snippet(stderr: Option<ChildStderr>) -> String {
+    let Some(mut err) = stderr else {
+        return String::new();
+    };
+    let mut raw = String::new();
+    let _ = err.read_to_string(&mut raw);
+    let compact: String = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if compact.len() > 180 {
+        format!("{}...", &compact[..177])
+    } else {
+        compact
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn set_shared_error(shared: &SharedState, msg: String) {
+    if let Ok(mut g) = shared.error.lock() {
+        if g.is_none() {
+            *g = Some(msg);
+        }
+    }
+}
+
 #[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
 fn stream_audio(path: String, _start_sec: f64, shared: Arc<SharedState>) {
+    let _exit_guard = ExitGuard(Arc::clone(&shared));
     let vol = f32::from_bits(shared.volume_bits.load(Ordering::Relaxed)).clamp(0.0, 1.5);
     let mut child = match Command::new("/usr/bin/afplay")
         .args(["-v", &format!("{:.2}", vol), &path])
@@ -270,9 +317,7 @@ fn stream_audio(path: String, _start_sec: f64, shared: Arc<SharedState>) {
     {
         Ok(c) => c,
         Err(e) => {
-            if let Ok(mut g) = shared.error.lock() {
-                *g = Some(format!("afplay failed: {}", e));
-            }
+            set_shared_error(&shared, format!("afplay failed: {}", e));
             return;
         }
     };
@@ -284,9 +329,19 @@ fn stream_audio(path: String, _start_sec: f64, shared: Arc<SharedState>) {
             break;
         }
         match child.try_wait() {
-            Ok(Some(_)) => {
+            Ok(Some(status)) => {
                 if !shared.stop_flag.load(Ordering::Relaxed) {
-                    shared.finished_naturally.store(true, Ordering::Relaxed);
+                    if status.success() {
+                        shared.finished_naturally.store(true, Ordering::Relaxed);
+                    } else {
+                        let detail = read_stderr_snippet(child.stderr.take());
+                        let msg = if detail.is_empty() {
+                            format!("afplay exited ({})", status)
+                        } else {
+                            format!("afplay exited ({}): {}", status, detail)
+                        };
+                        set_shared_error(&shared, msg);
+                    }
                 }
                 break;
             }
@@ -299,14 +354,78 @@ fn stream_audio(path: String, _start_sec: f64, shared: Arc<SharedState>) {
                 }
                 thread::sleep(Duration::from_millis(120));
             }
-            Err(_) => break,
+            Err(e) => {
+                set_shared_error(&shared, format!("afplay wait failed: {}", e));
+                break;
+            }
         }
     }
-    shared.pid1.store(0, Ordering::Relaxed);
+}
+
+#[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
+pub fn self_test_backend() -> Result<String, String> {
+    if Path::new("/usr/bin/afplay").is_file() {
+        Ok("afplay".to_string())
+    } else {
+        Err("/usr/bin/afplay not found".to_string())
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+fn spawn_linux_audio_sink() -> Result<(&'static str, Child), String> {
+    let candidates: [(&str, &[&str]); 3] = [
+        (
+            "pw-cat",
+            &[
+                "--playback",
+                "--rate",
+                "44100",
+                "--channels",
+                "2",
+                "--format",
+                "s16",
+                "-P",
+                "{ application.name = \"Nexus Desktop\", media.name = \"Nexus Desktop\" }",
+                "-",
+            ],
+        ),
+        (
+            "paplay",
+            &[
+                "--raw",
+                "--rate=44100",
+                "--channels=2",
+                "--format=s16le",
+                "--client-name=Nexus Desktop",
+                "--stream-name=Music",
+            ],
+        ),
+        (
+            "aplay",
+            &["-q", "-t", "raw", "-f", "S16_LE", "-c", "2", "-r", "44100", "-"],
+        ),
+    ];
+
+    let mut errs = Vec::new();
+    for (bin, args) in candidates {
+        match Command::new(bin)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => return Ok((bin, child)),
+            Err(e) => errs.push(format!("{}: {}", bin, e)),
+        }
+    }
+    Err(format!("No audio sink available ({})", errs.join("; ")))
 }
 
 #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
 fn stream_audio(path: String, start_sec: f64, shared: Arc<SharedState>) {
+    let _exit_guard = ExitGuard(Arc::clone(&shared));
+
     let mut ff_cmd = Command::new("ffmpeg");
     ff_cmd.args(["-v", "error", "-nostdin"]);
     if start_sec > 0.25 {
@@ -321,39 +440,17 @@ fn stream_audio(path: String, start_sec: f64, shared: Arc<SharedState>) {
     let mut ff = match ff_cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            if let Ok(mut g) = shared.error.lock() {
-                *g = Some(format!("ffmpeg failed: {}", e));
-            }
+            set_shared_error(&shared, format!("ffmpeg failed: {}", e));
             return;
         }
     };
     shared.pid1.store(ff.id(), Ordering::Relaxed);
 
-    let mut pw = match Command::new("pw-cat")
-        .args([
-            "--playback",
-            "--raw",
-            "--rate",
-            "44100",
-            "--channels",
-            "2",
-            "--format",
-            "s16",
-            "--media-name",
-            "Nexus Desktop",
-            "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(c) => c,
+    let (sink_name, mut pw) = match spawn_linux_audio_sink() {
+        Ok(s) => s,
         Err(e) => {
             cleanup_child(&mut ff);
-            if let Ok(mut g) = shared.error.lock() {
-                *g = Some(format!("pw-cat failed: {}", e));
-            }
+            set_shared_error(&shared, e);
             return;
         }
     };
@@ -364,6 +461,7 @@ fn stream_audio(path: String, start_sec: f64, shared: Arc<SharedState>) {
         None => {
             cleanup_child(&mut ff);
             cleanup_child(&mut pw);
+            set_shared_error(&shared, "ffmpeg stdout unavailable".to_string());
             return;
         }
     };
@@ -372,12 +470,15 @@ fn stream_audio(path: String, start_sec: f64, shared: Arc<SharedState>) {
         None => {
             cleanup_child(&mut ff);
             cleanup_child(&mut pw);
+            set_shared_error(&shared, format!("{} stdin unavailable", sink_name));
             return;
         }
     };
 
     let mut buf = vec![0u8; 8192];
     let mut natural_eof = false;
+    let mut write_err: Option<std::io::Error> = None;
+    let mut read_err: Option<std::io::Error> = None;
 
     loop {
         if shared.stop_flag.load(Ordering::Relaxed) {
@@ -413,30 +514,121 @@ fn stream_audio(path: String, start_sec: f64, shared: Arc<SharedState>) {
                         chunk[1] = bytes[1];
                     }
                 }
-                if pw_in.write_all(&buf[..even]).is_err() {
+                if let Err(e) = pw_in.write_all(&buf[..even]) {
+                    write_err = Some(e);
                     break;
                 }
                 shared
                     .samples_written
                     .fetch_add((even / 4) as u64, Ordering::Relaxed);
             }
-            Err(_) => break,
+            Err(e) => {
+                read_err = Some(e);
+                break;
+            }
         }
     }
 
     drop(pw_in);
     drop(ff_out);
 
-    if natural_eof && !shared.stop_flag.load(Ordering::Relaxed) {
-        let _ = ff.wait();
-        let _ = pw.wait();
-        shared.finished_naturally.store(true, Ordering::Relaxed);
+    if !shared.stop_flag.load(Ordering::Relaxed) {
+        if natural_eof {
+            let ff_status = ff.wait();
+            let pw_status = pw.wait();
+            let ff_failed = match &ff_status {
+                Ok(st) => !st.success(),
+                Err(_) => true,
+            };
+            let pw_failed = match &pw_status {
+                Ok(st) => !st.success(),
+                Err(_) => true,
+            };
+            if ff_failed {
+                let detail = read_stderr_snippet(ff.stderr.take());
+                let msg = if detail.is_empty() {
+                    format!("ffmpeg decode failed ({:?})", ff_status)
+                } else {
+                    format!("ffmpeg decode failed: {}", detail)
+                };
+                set_shared_error(&shared, msg);
+            } else if pw_failed {
+                let detail = read_stderr_snippet(pw.stderr.take());
+                let msg = if detail.is_empty() {
+                    format!("{} failed ({:?})", sink_name, pw_status)
+                } else {
+                    format!("{} failed: {}", sink_name, detail)
+                };
+                set_shared_error(&shared, msg);
+            } else {
+                shared.finished_naturally.store(true, Ordering::Relaxed);
+            }
+        } else {
+            let _ = ff.kill();
+            let _ = ff.wait();
+            let pw_status = pw.wait();
+            let pw_detail = read_stderr_snippet(pw.stderr.take());
+            let ff_detail = read_stderr_snippet(ff.stderr.take());
+            let detail = if !pw_detail.is_empty() {
+                pw_detail
+            } else if !ff_detail.is_empty() {
+                ff_detail
+            } else if let Some(e) = write_err {
+                format!("write error: {} ({:?})", e, pw_status)
+            } else if let Some(e) = read_err {
+                format!("read error: {}", e)
+            } else {
+                format!("stream interrupted ({:?})", pw_status)
+            };
+            set_shared_error(&shared, format!("{} playback error: {}", sink_name, detail));
+        }
     } else {
         cleanup_child(&mut ff);
         cleanup_child(&mut pw);
     }
-    shared.pid1.store(0, Ordering::Relaxed);
-    shared.pid2.store(0, Ordering::Relaxed);
+}
+
+#[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+pub fn self_test_backend() -> Result<String, String> {
+    let ff_check = Command::new("ffmpeg")
+        .arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("ffmpeg check failed: {}", e))?;
+    if !ff_check.status.success() {
+        return Err(format!(
+            "ffmpeg -version exited with {}",
+            ff_check.status
+        ));
+    }
+
+    let (sink_name, mut child) = spawn_linux_audio_sink()?;
+    let silence = vec![0u8; 8820]; // 0.05s of 44.1kHz stereo s16le silence
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(e) = stdin.write_all(&silence) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let detail = read_stderr_snippet(child.stderr.take());
+            return Err(format!(
+                "{} stdin write failed: {} {}",
+                sink_name, e, detail
+            ));
+        }
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("{} wait failed: {}", sink_name, e))?;
+    if !status.success() {
+        let detail = read_stderr_snippet(child.stderr.take());
+        return Err(if detail.is_empty() {
+            format!("{} exited with {}", sink_name, status)
+        } else {
+            format!("{} failed ({}): {}", sink_name, status, detail)
+        });
+    }
+    Ok(format!("ffmpeg+{}", sink_name))
 }
 
 #[cfg(target_arch = "wasm32")]

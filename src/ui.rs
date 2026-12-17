@@ -1509,7 +1509,7 @@ impl NexusApp {
                                 {
                                     if snap.track_id.is_empty() {
                                         app.play_track_at_filtered(0);
-                                    } else if snap.finished_naturally {
+                                    } else if snap.finished_naturally || !snap.playing {
                                         app.audio.seek(0.0);
                                     } else {
                                         app.audio.toggle_pause();
@@ -1528,6 +1528,9 @@ impl NexusApp {
                                     format!("{} — {}", snap.title, snap.artist)
                                 };
                                 ui.label(RichText::new(title_txt).strong().color(LCARS_CREAM));
+                                if let Some(err) = &snap.error {
+                                    ui.label(RichText::new(err).color(LCARS_RED).small());
+                                }
 
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if lcars_circle_transport(ui, TransportGlyph::Expand, false, false, 26.0)
@@ -1694,7 +1697,7 @@ impl NexusApp {
                                             {
                                                 if snap.track_id.is_empty() {
                                                     app.play_track_at_filtered(0);
-                                                } else if snap.finished_naturally {
+                                                } else if snap.finished_naturally || !snap.playing {
                                                     app.audio.seek(0.0);
                                                 } else {
                                                     app.audio.toggle_pause();
@@ -1834,7 +1837,7 @@ impl NexusApp {
                     if ui.button(RichText::new(play_lbl).strong().color(accent)).clicked() {
                         if snap.track_id.is_empty() {
                             app.play_track_at_filtered(0);
-                        } else if snap.finished_naturally {
+                        } else if snap.finished_naturally || !snap.playing {
                             app.audio.seek(0.0);
                         } else {
                             app.audio.toggle_pause();
@@ -2164,6 +2167,14 @@ impl eframe::App for NexusApp {
                                 .color(if is_lcars { LCARS_LAVENDER } else { LCARS_CREAM }),
                         );
                     }
+                    if let Some(err) = &snap.error {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(err)
+                                .size(14.0)
+                                .color(if is_lcars { LCARS_RED } else { Color32::LIGHT_RED }),
+                        );
+                    }
                     ui.add_space(10.0);
                     let dur = snap.duration_sec.max(1.0) as f32;
                     let mut pos = self.seek_drag.unwrap_or(snap.elapsed_sec as f32).clamp(0.0, dur);
@@ -2199,6 +2210,8 @@ impl eframe::App for NexusApp {
                             if lcars_circle_transport(ui, pg, true, false, 44.0).clicked() {
                                 if snap.track_id.is_empty() {
                                     self.play_track_at_filtered(0);
+                                } else if snap.finished_naturally || !snap.playing {
+                                    self.audio.seek(0.0);
                                 } else {
                                     self.audio.toggle_pause();
                                 }
@@ -2220,6 +2233,8 @@ impl eframe::App for NexusApp {
                             if ui.button(RichText::new(play_lbl).strong().size(18.0).color(accent)).clicked() {
                                 if snap.track_id.is_empty() {
                                     self.play_track_at_filtered(0);
+                                } else if snap.finished_naturally || !snap.playing {
+                                    self.audio.seek(0.0);
                                 } else {
                                     self.audio.toggle_pause();
                                 }
