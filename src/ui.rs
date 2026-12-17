@@ -72,7 +72,7 @@ fn lcars_pill_btn(
     ui.painter().rect_filled(rect, rounding, bg);
     if let Some(bcol) = border {
         ui.painter()
-            .rect_stroke(rect.shrink(0.75), rounding, Stroke::new(1.5, bcol));
+            .rect_stroke(rect.shrink(0.75), rounding, Stroke::new(1.5_f32, bcol));
     }
     ui.painter().galley(
         rect.center() - galley.size() * 0.5,
@@ -151,7 +151,7 @@ fn lcars_nav_block(
         let bar = Rect::from_min_max(rect.left_top(), Pos2::new(rect.left() + 6.0, rect.bottom()));
         ui.painter().rect_filled(bar, Rounding::ZERO, LCARS_CREAM);
         ui.painter()
-            .rect_stroke(rect.shrink(0.75), rounding, Stroke::new(1.5, LCARS_CREAM));
+            .rect_stroke(rect.shrink(0.75), rounding, Stroke::new(1.5_f32, LCARS_CREAM));
     }
     ui.painter().text(
         Pos2::new(rect.left() + 12.0, rect.bottom() - 5.0),
@@ -215,10 +215,10 @@ fn lcars_circle_transport(
     ui.painter().rect_filled(rect, rounding, bg);
     if !use_filled {
         ui.painter()
-            .rect_stroke(rect.shrink(0.75), rounding, Stroke::new(1.5, LCARS_PEACH));
+            .rect_stroke(rect.shrink(0.75), rounding, Stroke::new(1.5_f32, LCARS_PEACH));
     }
     let fg = if use_filled { Color32::BLACK } else { LCARS_GOLD };
-    let st = Stroke::new(1.7, fg);
+    let st = Stroke::new(1.7_f32, fg);
     match glyph {
         TransportGlyph::Play => {
             let s = r * 0.42;
@@ -1041,7 +1041,7 @@ impl eframe::App for NexusApp {
                             if is_lcars {
                                 egui::Frame::none()
                                     .fill(LCARS_VOID)
-                                    .stroke(Stroke::new(2.0, LCARS_ORANGE))
+                                    .stroke(Stroke::new(2.0_f32, LCARS_ORANGE))
                                     .rounding(Rounding::same(14.0))
                                     .inner_margin(4.0)
                                     .show(ui, |ui| {
@@ -1178,7 +1178,7 @@ impl eframe::App for NexusApp {
                     let n1 = nc + Vec2::new(-7.0, 0.0);
                     let n2 = nc + Vec2::new(6.0, -7.0);
                     let n3 = nc + Vec2::new(6.0, 7.0);
-                    let nst = Stroke::new(2.0, Color32::BLACK);
+                    let nst = Stroke::new(2.0_f32, Color32::BLACK);
                     ui.painter().line_segment([n1, n2], nst);
                     ui.painter().line_segment([n1, n3], nst);
                     ui.painter().circle_stroke(n1, 3.5, nst);
@@ -1365,203 +1365,243 @@ impl eframe::App for NexusApp {
         } else {
             egui::Frame::side_top_panel(&ctx.style())
         };
-        egui::TopBottomPanel::bottom("audio_bar").frame(bottom_frame).show(ctx, |ui| {
+        let mut bottom_panel = egui::TopBottomPanel::bottom("audio_bar").frame(bottom_frame);
+        if is_lcars {
+            bottom_panel = bottom_panel.exact_height(114.0).resizable(false);
+        }
+        bottom_panel.show(ctx, |ui| {
             if is_lcars {
                 draw_orange_rule(ui);
                 egui::Frame::none()
                     .fill(LCARS_VOID)
-                    .inner_margin(Margin::symmetric(12.0, 8.0))
+                    .inner_margin(Margin::symmetric(12.0, 6.0))
                     .show(ui, |ui| {
-                        ui.columns(3, |cols| {
-                            // Left: mini art + track title
-                            cols[0].horizontal(|ui| {
-                                let (icon_rect, icon_resp) =
-                                    ui.allocate_exact_size(Vec2::splat(38.0), Sense::click());
-                                ui.painter().rect_filled(
-                                    icon_rect,
-                                    Rounding::same(8.0),
-                                    Color32::from_rgb(20, 26, 38),
-                                );
-                                ui.painter().text(
-                                    icon_rect.center(),
-                                    Align2::CENTER_CENTER,
-                                    "♪",
-                                    FontId::proportional(18.0),
-                                    LCARS_ICE,
-                                );
-                                if icon_resp.clicked() {
-                                    self.now_playing_full = true;
-                                }
-                                ui.add_space(6.0);
-                                ui.vertical(|ui| {
-                                    if snap.title.is_empty() {
-                                        ui.label(
-                                            RichText::new("Nothing playing")
-                                                .strong()
-                                                .size(14.0)
-                                                .color(LCARS_CREAM),
-                                        );
-                                        ui.label(
-                                            RichText::new(format!("{} tracks ready", self.music.tracks.len()))
-                                                .small()
-                                                .color(LCARS_GOLD),
-                                        );
-                                    } else {
-                                        ui.label(
-                                            RichText::new(&snap.title)
-                                                .strong()
-                                                .size(14.0)
-                                                .color(LCARS_CREAM),
-                                        );
-                                        ui.label(
-                                            RichText::new(&snap.artist)
-                                                .small()
-                                                .color(LCARS_GOLD),
-                                        );
-                                    }
-                                });
-                            });
+                        let total_w = ui.available_width().max(600.0);
+                        let left_w = (total_w * 0.25).clamp(180.0, 280.0);
+                        let right_w = (total_w * 0.25).clamp(170.0, 250.0);
+                        let center_w = (total_w - left_w - right_w - 16.0).max(260.0);
 
-                            // Center: circular transport controls + seek bar
-                            cols[1].vertical_centered(|ui| {
-                                let row_w = 186.0_f32;
-                                ui.horizontal(|ui| {
-                                    ui.add_space(((ui.available_width() - row_w) * 0.5).max(0.0));
-                                    if lcars_circle_transport(
-                                        ui,
-                                        TransportGlyph::Shuffle,
-                                        false,
-                                        self.shuffle,
-                                        30.0,
-                                    )
-                                    .on_hover_text("Shuffle")
-                                    .clicked()
-                                    {
-                                        self.shuffle = !self.shuffle;
+                        ui.horizontal(|ui| {
+                            // Left: mini art badge + track title
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(left_w, 62.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    let (icon_rect, icon_resp) =
+                                        ui.allocate_exact_size(Vec2::splat(38.0), Sense::click());
+                                    ui.painter().rect_filled(
+                                        icon_rect,
+                                        Rounding::same(8.0),
+                                        Color32::from_rgb(20, 26, 38),
+                                    );
+                                    ui.painter().text(
+                                        icon_rect.center(),
+                                        Align2::CENTER_CENTER,
+                                        "♪",
+                                        FontId::proportional(18.0),
+                                        LCARS_ICE,
+                                    );
+                                    if icon_resp.on_hover_text("Now Playing").clicked() {
+                                        self.now_playing_full = true;
                                     }
-                                    if lcars_circle_transport(
-                                        ui,
-                                        TransportGlyph::Prev,
-                                        false,
-                                        false,
-                                        30.0,
-                                    )
-                                    .on_hover_text("Previous")
-                                    .clicked()
-                                    {
-                                        self.play_prev();
-                                    }
-                                    let pg = if snap.playing && !snap.paused {
-                                        TransportGlyph::Pause
-                                    } else {
-                                        TransportGlyph::Play
-                                    };
-                                    if lcars_circle_transport(ui, pg, true, false, 38.0)
-                                        .on_hover_text("Play / Pause")
-                                        .clicked()
-                                    {
-                                        if snap.track_id.is_empty() {
-                                            self.play_track_at_filtered(0);
-                                        } else if snap.finished_naturally {
-                                            self.audio.seek(0.0);
+                                    ui.add_space(6.0);
+                                    ui.vertical(|ui| {
+                                        if snap.title.is_empty() {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new("Nothing playing")
+                                                        .strong()
+                                                        .size(14.0)
+                                                        .color(LCARS_CREAM),
+                                                )
+                                                .truncate(),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!("{} tracks ready", self.music.tracks.len()))
+                                                        .small()
+                                                        .color(LCARS_GOLD),
+                                                )
+                                                .truncate(),
+                                            );
                                         } else {
-                                            self.audio.toggle_pause();
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&snap.title)
+                                                        .strong()
+                                                        .size(14.0)
+                                                        .color(LCARS_CREAM),
+                                                )
+                                                .truncate(),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&snap.artist)
+                                                        .small()
+                                                        .color(LCARS_GOLD),
+                                                )
+                                                .truncate(),
+                                            );
                                         }
-                                    }
-                                    if lcars_circle_transport(
-                                        ui,
-                                        TransportGlyph::Next,
-                                        false,
-                                        false,
-                                        30.0,
-                                    )
-                                    .on_hover_text("Next")
-                                    .clicked()
-                                    {
-                                        self.play_next();
-                                    }
-                                    if lcars_circle_transport(
-                                        ui,
-                                        TransportGlyph::Stop,
-                                        false,
-                                        false,
-                                        30.0,
-                                    )
-                                    .on_hover_text("Stop")
-                                    .clicked()
-                                    {
-                                        self.audio.stop();
-                                    }
-                                });
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    let slider_w = (ui.available_width() - 96.0).clamp(140.0, 360.0);
-                                    let total_w = slider_w + 84.0;
-                                    ui.add_space(((ui.available_width() - total_w) * 0.5).max(0.0));
-                                    let dur = snap.duration_sec.max(1.0) as f32;
-                                    let mut pos = self
-                                        .seek_drag
-                                        .unwrap_or(snap.elapsed_sec as f32)
-                                        .clamp(0.0, dur);
-                                    ui.label(
-                                        RichText::new(format_duration(pos as f64))
-                                            .small()
-                                            .color(LCARS_GOLD),
-                                    );
-                                    let slider = egui::Slider::new(&mut pos, 0.0..=dur).show_value(false);
-                                    let resp = ui.add_sized([slider_w, 16.0], slider);
-                                    if resp.dragged() {
-                                        self.seek_drag = Some(pos);
-                                    } else if resp.drag_stopped() {
-                                        self.seek_drag = None;
-                                        self.audio.seek(pos as f64);
-                                    } else if resp.clicked() {
-                                        self.audio.seek(pos as f64);
-                                    }
-                                    ui.label(
-                                        RichText::new(format_duration(snap.duration_sec))
-                                            .small()
-                                            .color(LCARS_GOLD),
-                                    );
-                                });
-                            });
+                                    });
+                                },
+                            );
+
+                            // Center: circular transport controls + wide seek slider
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(center_w, 62.0),
+                                egui::Layout::top_down(egui::Align::Center),
+                                |ui| {
+                                    let row_w = 182.0_f32;
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(((ui.available_width() - row_w) * 0.5).max(0.0));
+                                        if lcars_circle_transport(
+                                            ui,
+                                            TransportGlyph::Shuffle,
+                                            false,
+                                            self.shuffle,
+                                            28.0,
+                                        )
+                                        .on_hover_text("Shuffle")
+                                        .clicked()
+                                        {
+                                            self.shuffle = !self.shuffle;
+                                        }
+                                        if lcars_circle_transport(
+                                            ui,
+                                            TransportGlyph::Prev,
+                                            false,
+                                            false,
+                                            28.0,
+                                        )
+                                        .on_hover_text("Previous")
+                                        .clicked()
+                                        {
+                                            self.play_prev();
+                                        }
+                                        let pg = if snap.playing && !snap.paused {
+                                            TransportGlyph::Pause
+                                        } else {
+                                            TransportGlyph::Play
+                                        };
+                                        if lcars_circle_transport(ui, pg, true, false, 36.0)
+                                            .on_hover_text("Play / Pause")
+                                            .clicked()
+                                        {
+                                            if snap.track_id.is_empty() {
+                                                self.play_track_at_filtered(0);
+                                            } else if snap.finished_naturally {
+                                                self.audio.seek(0.0);
+                                            } else {
+                                                self.audio.toggle_pause();
+                                            }
+                                        }
+                                        if lcars_circle_transport(
+                                            ui,
+                                            TransportGlyph::Next,
+                                            false,
+                                            false,
+                                            28.0,
+                                        )
+                                        .on_hover_text("Next")
+                                        .clicked()
+                                        {
+                                            self.play_next();
+                                        }
+                                        if lcars_circle_transport(
+                                            ui,
+                                            TransportGlyph::Stop,
+                                            false,
+                                            false,
+                                            28.0,
+                                        )
+                                        .on_hover_text("Stop")
+                                        .clicked()
+                                        {
+                                            self.audio.stop();
+                                        }
+                                    });
+                                    ui.add_space(3.0);
+                                    let slider_w = (center_w - 104.0).clamp(180.0, 520.0);
+                                    let total_seek_w = slider_w + 88.0;
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(((ui.available_width() - total_seek_w) * 0.5).max(0.0));
+                                        let dur = snap.duration_sec.max(1.0) as f32;
+                                        let mut pos = self
+                                            .seek_drag
+                                            .unwrap_or(snap.elapsed_sec as f32)
+                                            .clamp(0.0, dur);
+                                        ui.label(
+                                            RichText::new(format_duration(pos as f64))
+                                                .small()
+                                                .color(LCARS_GOLD),
+                                        );
+                                        ui.scope(|ui| {
+                                            ui.style_mut().spacing.slider_width = slider_w;
+                                            let resp = ui.add(
+                                                egui::Slider::new(&mut pos, 0.0..=dur).show_value(false),
+                                            );
+                                            if resp.dragged() {
+                                                self.seek_drag = Some(pos);
+                                            } else if resp.drag_stopped() {
+                                                self.seek_drag = None;
+                                                self.audio.seek(pos as f64);
+                                            } else if resp.clicked() {
+                                                self.audio.seek(pos as f64);
+                                            }
+                                        });
+                                        ui.label(
+                                            RichText::new(format_duration(snap.duration_sec))
+                                                .small()
+                                                .color(LCARS_GOLD),
+                                        );
+                                    });
+                                },
+                            );
 
                             // Right: volume + expand to Now Playing
-                            cols[2].with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if lcars_circle_transport(
-                                    ui,
-                                    TransportGlyph::Expand,
-                                    false,
-                                    false,
-                                    28.0,
-                                )
-                                .on_hover_text("Full-Screen Now Playing")
-                                .clicked()
-                                {
-                                    self.now_playing_full = true;
-                                }
-                                let mut vol = (self.audio.volume() * 100.0).round() as i32;
-                                if ui
-                                    .add(
-                                        egui::Slider::new(&mut vol, 0..=120)
-                                            .show_value(false),
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(right_w, 62.0),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if lcars_circle_transport(
+                                        ui,
+                                        TransportGlyph::Expand,
+                                        false,
+                                        false,
+                                        28.0,
                                     )
-                                    .changed()
-                                {
-                                    self.audio.set_volume(vol as f32 / 100.0);
-                                }
-                                ui.label(RichText::new("VOL").small().color(LCARS_ORANGE));
-                                if let Some(err) = snap.error {
-                                    ui.label(RichText::new(err).color(LCARS_RED).small());
-                                }
-                            });
+                                    .on_hover_text("Full-Screen Now Playing")
+                                    .clicked()
+                                    {
+                                        self.now_playing_full = true;
+                                    }
+                                    ui.scope(|ui| {
+                                        ui.style_mut().spacing.slider_width = 110.0;
+                                        let mut vol = (self.audio.volume() * 100.0).round() as i32;
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(&mut vol, 0..=120)
+                                                    .show_value(false),
+                                            )
+                                            .changed()
+                                        {
+                                            self.audio.set_volume(vol as f32 / 100.0);
+                                        }
+                                    });
+                                    ui.label(RichText::new("VOL").small().color(LCARS_ORANGE));
+                                    if let Some(err) = snap.error {
+                                        ui.label(RichText::new(err).color(LCARS_RED).small());
+                                    }
+                                },
+                            );
                         });
                     });
 
                 draw_orange_rule(ui);
                 egui::Frame::none()
                     .fill(LCARS_VOID)
-                    .inner_margin(Margin::symmetric(10.0, 5.0))
+                    .inner_margin(Margin::symmetric(10.0, 4.0))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             for (lbl, target_tab) in [
@@ -1744,7 +1784,7 @@ impl eframe::App for NexusApp {
                                 ui.add_space(8.0);
                                 egui::Frame::none()
                                     .fill(LCARS_CARD)
-                                    .stroke(Stroke::new(1.5, LCARS_ORANGE))
+                                    .stroke(Stroke::new(1.5_f32, LCARS_ORANGE))
                                     .rounding(8.0)
                                     .inner_margin(8.0)
                                     .show(ui, |ui| {
@@ -2053,7 +2093,7 @@ impl NexusApp {
         let is_lcars = self.theme == ThemeMode::TngLcars;
         let card_stroke = |col: Color32| {
             if is_lcars {
-                Stroke::new(1.5, col)
+                Stroke::new(1.5_f32, col)
             } else {
                 Stroke::NONE
             }
@@ -2079,6 +2119,8 @@ impl NexusApp {
                 .rounding(10.0)
                 .inner_margin(12.0)
                 .show(&mut cols[0], |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.set_min_height(114.0);
                     ui.label(RichText::new(if is_lcars { "MUSIC" } else { "Music" }).strong().size(15.0).color(LCARS_ORANGE));
                     ui.label(format!("{} tracks", self.music.tracks.len()));
                     ui.label(format!("{} libraries", self.music.libraries.len()));
@@ -2092,6 +2134,8 @@ impl NexusApp {
                 .rounding(10.0)
                 .inner_margin(12.0)
                 .show(&mut cols[1], |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.set_min_height(114.0);
                     ui.label(RichText::new(if is_lcars { "MEDIA & PHOTOS" } else { "Media & Photos" }).strong().size(15.0).color(if is_lcars { LCARS_LAVENDER } else { accent }));
                     ui.label(format!("{} assets", self.media_meta.total_count));
                     ui.label(format!("{} timeline months", self.media_timeline.len()));
@@ -2105,6 +2149,8 @@ impl NexusApp {
                 .rounding(10.0)
                 .inner_margin(12.0)
                 .show(&mut cols[2], |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.set_min_height(114.0);
                     ui.label(RichText::new(if is_lcars { "OFFLINE WIKI" } else { "Offline Wiki" }).strong().size(15.0).color(if is_lcars { LCARS_GOLD } else { accent }));
                     ui.label(if self.wiki_book.is_some() { "Connected (Kiwix)" } else { "Not connected" });
                     ui.label(format!("{} research docs", self.research.docs.len()));
@@ -2118,6 +2164,8 @@ impl NexusApp {
                 .rounding(10.0)
                 .inner_margin(12.0)
                 .show(&mut cols[3], |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.set_min_height(114.0);
                     ui.label(RichText::new(if is_lcars { "AI & VOICE" } else { "AI & Voice" }).strong().size(15.0).color(if is_lcars { LCARS_PERIWINKLE } else { accent }));
                     ui.label(self.cfg.ai.provider.label());
                     ui.label(format!("Wake word: '{}'", self.cfg.voice.wake_word));
@@ -2134,6 +2182,7 @@ impl NexusApp {
             .rounding(10.0)
             .inner_margin(12.0)
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.label(RichText::new(if is_lcars { "SYSTEM & POWER GUARD" } else { "System & Power Guard" }).strong().size(15.0).color(if is_lcars { LCARS_ICE } else { accent }));
                 ui.horizontal_wrapped(|ui| {
                     ui.label(format!("RAM: {:.1} / {:.1} GB", self.health.mem_used_gb, self.health.mem_total_gb));
@@ -2395,53 +2444,74 @@ impl NexusApp {
 
                                 for chunk_start in (start..idx).step_by(cols) {
                                     let chunk_end = (chunk_start + cols).min(idx);
-                                    let row_resp = ui.horizontal(|ui| {
+                                    let row_resp = ui.horizontal_top(|ui| {
                                         for pos in chunk_start..chunk_end {
                                             let asset = &items[pos];
-                                            egui::Frame::none()
-                                                .fill(card_bg)
-                                                .rounding(8.0)
-                                                .inner_margin(6.0)
-                                                .show(ui, |ui| {
-                                                    let img_h = (card_w * 0.68).round();
-                                                    ui.set_width(card_w - 12.0);
-                                                    ui.set_height(img_h + 44.0);
-                                                    if let Some(tex) = self.get_or_load_thumb(ctx, asset, &mut decode_budget) {
-                                                        let resp = ui.add(egui::ImageButton::new((
-                                                            tex.id(),
-                                                            Vec2::new(card_w - 24.0, img_h),
-                                                        )));
-                                                        if resp.clicked() {
-                                                            if asset.kind == "video" {
-                                                                if let Err(e) = open_with_system(&asset.full_path) {
-                                                                    self.toast(e);
-                                                                }
-                                                            } else {
-                                                                self.lightbox_idx = Some(pos);
-                                                            }
-                                                        }
-                                                    } else if ui
-                                                        .add_sized(
-                                                            [card_w - 24.0, img_h],
-                                                            egui::Button::new(format!("[{}]", asset.kind)),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        if asset.kind == "video" {
-                                                            if let Err(e) = open_with_system(&asset.full_path) {
-                                                                self.toast(e);
-                                                            }
+                                            let img_h = (card_w * 0.68).round();
+                                            let is_lcars = self.theme == ThemeMode::TngLcars;
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(card_w, img_h + 58.0),
+                                                egui::Layout::top_down(egui::Align::Min),
+                                                |ui| {
+                                                    egui::Frame::none()
+                                                        .fill(card_bg)
+                                                        .stroke(if is_lcars {
+                                                            Stroke::new(1.0_f32, Color32::from_rgb(70, 50, 95))
                                                         } else {
-                                                            self.lightbox_idx = Some(pos);
-                                                        }
-                                                    }
-                                                    ui.label(RichText::new(&asset.name).small().strong());
-                                                    ui.label(
-                                                        RichText::new(format!("{} · {}", asset.date, asset.collection))
-                                                            .weak()
-                                                            .small(),
-                                                    );
-                                                });
+                                                            Stroke::NONE
+                                                        })
+                                                        .rounding(8.0)
+                                                        .inner_margin(6.0)
+                                                        .show(ui, |ui| {
+                                                            ui.vertical(|ui| {
+                                                                ui.set_width(card_w - 14.0);
+                                                                if let Some(tex) = self.get_or_load_thumb(ctx, asset, &mut decode_budget) {
+                                                                    let resp = ui.add(egui::ImageButton::new((
+                                                                        tex.id(),
+                                                                        Vec2::new(card_w - 26.0, img_h),
+                                                                    )));
+                                                                    if resp.clicked() {
+                                                                        if asset.kind == "video" {
+                                                                            if let Err(e) = open_with_system(&asset.full_path) {
+                                                                                self.toast(e);
+                                                                            }
+                                                                        } else {
+                                                                            self.lightbox_idx = Some(pos);
+                                                                        }
+                                                                    }
+                                                                } else if ui
+                                                                    .add_sized(
+                                                                        [card_w - 26.0, img_h],
+                                                                        egui::Button::new(format!("[{}]", asset.kind)),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    if asset.kind == "video" {
+                                                                        if let Err(e) = open_with_system(&asset.full_path) {
+                                                                            self.toast(e);
+                                                                        }
+                                                                    } else {
+                                                                        self.lightbox_idx = Some(pos);
+                                                                    }
+                                                                }
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(&asset.name).small().strong(),
+                                                                    )
+                                                                    .truncate(),
+                                                                );
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(format!("{} · {}", asset.date, asset.collection))
+                                                                            .weak()
+                                                                            .small(),
+                                                                    )
+                                                                    .truncate(),
+                                                                );
+                                                            });
+                                                        });
+                                                },
+                                            );
                                         }
                                     });
                                     if visible_ym.is_none()
@@ -3103,7 +3173,15 @@ impl NexusApp {
     fn render_apps(&mut self, ui: &mut egui::Ui) {
         let accent = self.theme.accent();
         let card_bg = self.theme.card_bg();
-        ui.heading(RichText::new("Native Studio, Creator & Games Launcher").color(accent));
+        let is_lcars = self.theme == ThemeMode::TngLcars;
+        ui.heading(
+            RichText::new(if is_lcars {
+                "STUDIO, CREATOR & UTILITIES LAUNCHER"
+            } else {
+                "Native Studio, Creator & Games Launcher"
+            })
+            .color(if is_lcars { LCARS_GOLD } else { accent }),
+        );
         ui.label("Launches directly on this machine from your local config.json.");
         ui.add_space(8.0);
 
@@ -3120,25 +3198,112 @@ impl NexusApp {
         }
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            let avail_w = ui.available_width().max(260.0);
+            let gap = 12.0_f32;
+            let cols = ((avail_w + gap) / 276.0).floor().clamp(1.0, 4.0) as usize;
+            let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32)
+                .floor()
+                .max(200.0);
+            let okuda_cycle = [
+                LCARS_ORANGE,
+                LCARS_LAVENDER,
+                LCARS_GOLD,
+                LCARS_ICE,
+                LCARS_PERIWINKLE,
+                LCARS_PEACH,
+            ];
+
             for cat in categories {
-                ui.label(RichText::new(&cat).strong().size(16.0).color(accent));
-                ui.horizontal_wrapped(|ui| {
-                    for app in self.cfg.apps.iter().filter(|a| a.category == cat).cloned().collect::<Vec<_>>() {
-                        egui::Frame::none().fill(card_bg).rounding(10.0).inner_margin(12.0).show(ui, |ui| {
-                            ui.set_width(265.0);
-                            ui.label(RichText::new(&app.name).strong().size(15.0));
-                            ui.label(RichText::new(&app.desc).weak().small());
-                            ui.add_space(6.0);
-                            if ui.button(format!("Launch {}", app.name)).clicked() {
-                                match launch_app(&self.cfg, &app) {
-                                    Ok(()) => self.toast(format!("Launched {}", app.name)),
-                                    Err(e) => self.toast(e),
-                                }
-                            }
-                        });
-                    }
-                });
-                ui.add_space(10.0);
+                ui.label(
+                    RichText::new(if is_lcars {
+                        cat.to_uppercase()
+                    } else {
+                        cat.clone()
+                    })
+                    .strong()
+                    .size(16.0)
+                    .color(if is_lcars { LCARS_GOLD } else { accent }),
+                );
+                ui.add_space(4.0);
+                let cat_apps: Vec<LauncherApp> = self
+                    .cfg
+                    .apps
+                    .iter()
+                    .filter(|a| a.category == cat)
+                    .cloned()
+                    .collect();
+
+                for (row_idx, chunk) in cat_apps.chunks(cols).enumerate() {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for (col_idx, app) in chunk.iter().enumerate() {
+                            let border_col = okuda_cycle[(row_idx * cols + col_idx) % okuda_cycle.len()];
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(card_w, 126.0),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    egui::Frame::none()
+                                        .fill(card_bg)
+                                        .stroke(if is_lcars {
+                                            Stroke::new(1.5_f32, border_col)
+                                        } else {
+                                            Stroke::new(1.0_f32, Color32::from_rgb(38, 48, 66))
+                                        })
+                                        .rounding(10.0)
+                                        .inner_margin(12.0)
+                                        .show(ui, |ui| {
+                                            ui.vertical(|ui| {
+                                                ui.set_width(card_w - 24.0);
+                                                ui.set_min_height(102.0);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&app.name)
+                                                            .strong()
+                                                            .size(15.0)
+                                                            .color(if is_lcars {
+                                                                border_col
+                                                            } else {
+                                                                Color32::WHITE
+                                                            }),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                ui.add_space(2.0);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&app.desc).weak().small(),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                                ui.add_space(8.0);
+                                                let clicked = if is_lcars {
+                                                    lcars_pill_btn(
+                                                        ui,
+                                                        &format!("LAUNCH {}", app.name.to_uppercase()),
+                                                        border_col,
+                                                        Color32::BLACK,
+                                                        None,
+                                                        28.0,
+                                                        11.0,
+                                                    )
+                                                    .clicked()
+                                                } else {
+                                                    ui.button(format!("Launch {}", app.name)).clicked()
+                                                };
+                                                if clicked {
+                                                    match launch_app(&self.cfg, app) {
+                                                        Ok(()) => self.toast(format!("Launched {}", app.name)),
+                                                        Err(e) => self.toast(e),
+                                                    }
+                                                }
+                                            });
+                                        });
+                                },
+                            );
+                        }
+                    });
+                    ui.add_space(10.0);
+                }
             }
         });
     }
@@ -3234,7 +3399,7 @@ impl NexusApp {
         let card_bg = self.theme.card_bg();
         egui::Frame::none()
             .fill(if is_lcars { Color32::from_rgb(8, 8, 14) } else { card_bg })
-            .stroke(Stroke::new(1.0, if is_lcars { LCARS_PERIWINKLE } else { Color32::from_rgb(55, 65, 85) }))
+            .stroke(Stroke::new(1.0_f32, if is_lcars { LCARS_PERIWINKLE } else { Color32::from_rgb(55, 65, 85) }))
             .rounding(8.0)
             .inner_margin(8.0)
             .show(ui, |ui| {
@@ -3260,7 +3425,7 @@ impl NexusApp {
         let is_lcars = self.theme == ThemeMode::TngLcars;
         let frame_stroke = |col: Color32| {
             if is_lcars {
-                Stroke::new(1.5, col)
+                Stroke::new(1.5_f32, col)
             } else {
                 Stroke::NONE
             }

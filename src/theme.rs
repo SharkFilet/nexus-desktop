@@ -98,16 +98,16 @@ impl ThemeMode {
                 visuals.override_text_color = Some(LCARS_CREAM);
                 visuals.widgets.noninteractive.bg_fill = LCARS_VOID;
                 visuals.widgets.noninteractive.bg_stroke =
-                    Stroke::new(1.0, Color32::from_rgb(110, 68, 12));
+                    Stroke::new(1.0_f32, Color32::from_rgb(110, 68, 12));
                 visuals.widgets.inactive.bg_fill = Color32::from_rgb(20, 18, 28);
-                visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, LCARS_ORANGE);
-                visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, LCARS_GOLD);
+                visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, LCARS_ORANGE);
+                visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, LCARS_GOLD);
                 visuals.widgets.hovered.bg_fill = LCARS_LAVENDER;
-                visuals.widgets.hovered.fg_stroke = Stroke::new(1.5, Color32::BLACK);
+                visuals.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, Color32::BLACK);
                 visuals.widgets.active.bg_fill = LCARS_ORANGE;
-                visuals.widgets.active.fg_stroke = Stroke::new(1.5, Color32::BLACK);
+                visuals.widgets.active.fg_stroke = Stroke::new(1.5_f32, Color32::BLACK);
                 visuals.selection.bg_fill = LCARS_ORANGE;
-                visuals.selection.stroke = Stroke::new(1.0, Color32::BLACK);
+                visuals.selection.stroke = Stroke::new(1.0_f32, Color32::BLACK);
                 visuals.slider_trailing_fill = true;
             }
         }
