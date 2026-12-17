@@ -5,6 +5,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 
 #[derive(Debug, Clone)]
 pub struct MusicLibrary {
@@ -177,20 +180,202 @@ pub fn format_ym_heading(ym: &str) -> String {
     }
 }
 
-fn open_ro_sqlite(path: &str) -> rusqlite::Result<Connection> {
+static DB_SYNC_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct SyncInFlightGuard;
+impl Drop for SyncInFlightGuard {
+    fn drop(&mut self) {
+        DB_SYNC_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
+fn is_network_mount(path: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        path.starts_with("/Volumes/")
+            && !path.starts_with("/Volumes/Macintosh HD/")
+            && path != "/Volumes/Macintosh HD"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        path.starts_with("/mnt/") || path.starts_with("/media/") || path.contains("/gvfs/")
+    }
+}
+
+fn fnv1a64(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn db_cache_dir() -> PathBuf {
+    let base = std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir());
+    let dir = base.join(".cache").join("nexus-desktop").join("db");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn cached_db_path(source_path: &str) -> PathBuf {
+    let name = Path::new(source_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("index.db");
+    db_cache_dir().join(format!("{:016x}_{}", fnv1a64(source_path), name))
+}
+
+fn file_stamp(p: &str) -> (u64, u64) {
+    let Ok(meta) = fs::metadata(p) else {
+        return (0, 0);
+    };
+    let len = meta.len();
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    (len, mtime)
+}
+
+fn remote_stamp(source_path: &str) -> Option<String> {
+    if fs::metadata(source_path).is_err() {
+        return None;
+    }
+    let (l1, m1) = file_stamp(source_path);
+    let (l2, m2) = file_stamp(&format!("{}-wal", source_path));
+    Some(format!("{}:{}:{}:{}", l1, m1, l2, m2))
+}
+
+fn open_local_ro_sqlite(path: &Path) -> rusqlite::Result<Connection> {
+    let path_str = path.to_string_lossy();
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     if let Ok(conn) = Connection::open_with_flags(path, flags) {
-        if conn.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |_| Ok(())).is_ok() {
+        if conn
+            .query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |_| Ok(()))
+            .is_ok()
+        {
             return Ok(conn);
         }
     }
-    let uri = format!("file:{}?immutable=1", path);
+    let uri = format!("file:{}?immutable=1", path_str);
     Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)
+}
+
+fn copy_db_snapshot(source_path: &str, dest: &Path) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = PathBuf::from(format!("{}.tmp", dest.display()));
+    let tmp_wal = format!("{}-wal", tmp.display());
+    let tmp_shm = format!("{}-shm", tmp.display());
+    let _ = fs::remove_file(&tmp);
+    let _ = fs::remove_file(&tmp_wal);
+    let _ = fs::remove_file(&tmp_shm);
+
+    fs::copy(source_path, &tmp).map_err(|e| format!("copy failed: {}", e))?;
+
+    let src_wal = format!("{}-wal", source_path);
+    if fs::metadata(&src_wal).map(|m| m.len() > 0).unwrap_or(false) {
+        if fs::copy(&src_wal, &tmp_wal).is_ok() {
+            if let Ok(rw) = Connection::open_with_flags(
+                &tmp,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) {
+                let _ = rw.execute_batch(
+                    "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;",
+                );
+            }
+        }
+        let _ = fs::remove_file(&tmp_wal);
+        let _ = fs::remove_file(&tmp_shm);
+    }
+
+    let valid = open_local_ro_sqlite(&tmp)
+        .and_then(|c| c.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |_| Ok(())))
+        .is_ok();
+    if !valid {
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&tmp_wal);
+        let _ = fs::remove_file(&tmp_shm);
+        fs::copy(source_path, &tmp).map_err(|e| format!("fallback copy failed: {}", e))?;
+        let conn = open_local_ro_sqlite(&tmp)
+            .map_err(|e| format!("cached snapshot unreadable: {}", e))?;
+        conn.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |_| Ok(()))
+            .map_err(|e| format!("cached snapshot validation failed: {}", e))?;
+    }
+
+    fs::rename(&tmp, dest).map_err(|e| format!("rename failed: {}", e))?;
+    if let Some(stamp) = remote_stamp(source_path) {
+        let _ = fs::write(format!("{}.meta", dest.display()), stamp);
+    }
+    Ok(())
+}
+
+fn open_ro_sqlite(path: &str) -> rusqlite::Result<Connection> {
+    if is_network_mount(path) {
+        let dest = cached_db_path(path);
+        if !dest.exists() && Path::new(path).exists() {
+            let _ = copy_db_snapshot(path, &dest);
+        }
+        if dest.exists() {
+            return open_local_ro_sqlite(&dest);
+        }
+    }
+    open_local_ro_sqlite(Path::new(path))
+}
+
+fn db_available(path: &str) -> bool {
+    !path.is_empty()
+        && (Path::new(path).exists()
+            || (is_network_mount(path) && cached_db_path(path).exists()))
+}
+
+pub fn sync_remote_dbs_async(cfg: &AppConfig, done_flag: Arc<AtomicBool>) {
+    let candidates: Vec<String> = [
+        cfg.expand(&cfg.music_db_path),
+        cfg.expand(&cfg.media_db_path),
+        cfg.expand(&cfg.research_db_path),
+    ]
+    .into_iter()
+    .filter(|p| !p.is_empty() && is_network_mount(p))
+    .collect();
+
+    if candidates.is_empty() {
+        return;
+    }
+    if DB_SYNC_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        return;
+    }
+
+    std::thread::spawn(move || {
+        let _guard = SyncInFlightGuard;
+        let mut updated = false;
+        for src in candidates {
+            let Some(stamp) = remote_stamp(&src) else {
+                continue;
+            };
+            let dest = cached_db_path(&src);
+            let meta_path = format!("{}.meta", dest.display());
+            let prev = fs::read_to_string(&meta_path).ok();
+            let needs_copy = !dest.exists() || prev.as_deref().map(str::trim) != Some(stamp.as_str());
+            if needs_copy && copy_db_snapshot(&src, &dest).is_ok() {
+                updated = true;
+            }
+        }
+        if updated {
+            done_flag.store(true, Ordering::Relaxed);
+        }
+    });
 }
 
 pub fn load_music_catalog(cfg: &AppConfig) -> MusicCatalog {
     let db_path = cfg.expand(&cfg.music_db_path);
-    if db_path.is_empty() || !Path::new(&db_path).exists() {
+    if !db_available(&db_path) {
         return MusicCatalog {
             libraries: vec![],
             playlists: vec![],
@@ -357,7 +542,7 @@ pub fn find_cover_in_track_dir(track_path: &str) -> Option<String> {
 
 pub fn load_media_meta(cfg: &AppConfig) -> MediaCatalog {
     let db_path = cfg.expand(&cfg.media_db_path);
-    if db_path.is_empty() || !Path::new(&db_path).exists() {
+    if !db_available(&db_path) {
         return MediaCatalog {
             collections: vec![],
             timeline: vec![],
@@ -592,7 +777,7 @@ pub fn query_media_assets(
 
 pub fn load_research_catalog(cfg: &AppConfig) -> ResearchCatalog {
     let db_path = cfg.expand(&cfg.research_db_path);
-    if db_path.is_empty() || !Path::new(&db_path).exists() {
+    if !db_available(&db_path) {
         return ResearchCatalog {
             docs: vec![],
             passage_count: 0,

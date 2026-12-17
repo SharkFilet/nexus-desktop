@@ -5,9 +5,9 @@ use crate::data::{
     find_cover_in_track_dir, format_bytes, format_duration, format_ym_heading, launch_app,
     list_vault_dir, load_media_meta, load_music_catalog, load_research_catalog,
     open_with_system, query_media_assets, query_media_timeline, read_system_health,
-    read_text_preview, search_research_passages, set_keepawake_force, toggle_touchscreen,
-    MediaAsset, MediaCatalog, MusicCatalog, ResearchCatalog, ResearchPassage, SystemHealth,
-    TimelineMonth, VaultEntry,
+    read_text_preview, search_research_passages, set_keepawake_force, sync_remote_dbs_async,
+    toggle_touchscreen, MediaAsset, MediaCatalog, MusicCatalog, ResearchCatalog, ResearchPassage,
+    SystemHealth, TimelineMonth, VaultEntry,
 };
 use crate::theme::ThemeMode;
 use crate::voice::{
@@ -17,7 +17,9 @@ use crate::wiki::{discover_book, fetch_article, search_wiki, WikiArticle, WikiHi
 use egui::{Color32, ColorImage, Key, RichText, TextureHandle, TextureOptions, Vec2};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +126,7 @@ pub struct NexusApp {
     // System
     health: SystemHealth,
     last_health_poll: Instant,
+    db_sync_done: Arc<AtomicBool>,
 }
 
 impl NexusApp {
@@ -218,9 +221,11 @@ impl NexusApp {
             audio_inputs: list_audio_inputs(),
             health,
             last_health_poll: Instant::now(),
+            db_sync_done: Arc::new(AtomicBool::new(false)),
         };
         app.rebuild_music_filter();
         app.refresh_media_query();
+        sync_remote_dbs_async(&app.cfg, app.db_sync_done.clone());
         app
     }
 
@@ -571,6 +576,16 @@ fn load_texture_from_path(
 
 impl eframe::App for NexusApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.db_sync_done.swap(false, Ordering::Relaxed) {
+            self.music = load_music_catalog(&self.cfg);
+            self.rebuild_music_filter();
+            self.media_meta = load_media_meta(&self.cfg);
+            self.media_timeline = self.media_meta.timeline.clone();
+            self.media_dirty = true;
+            self.research = load_research_catalog(&self.cfg);
+            self.toast("Synced latest library indexes");
+        }
+
         if self.last_health_poll.elapsed() >= Duration::from_secs(5) {
             self.health = read_system_health(&self.cfg);
             self.last_health_poll = Instant::now();
@@ -985,10 +1000,12 @@ impl NexusApp {
         self.music = load_music_catalog(&self.cfg);
         self.rebuild_music_filter();
         self.media_meta = load_media_meta(&self.cfg);
+        self.media_timeline = self.media_meta.timeline.clone();
         self.thumb_cache.clear();
         self.thumb_order.clear();
         self.media_dirty = true;
         self.research = load_research_catalog(&self.cfg);
+        sync_remote_dbs_async(&self.cfg, self.db_sync_done.clone());
         self.refresh_vault();
         if !self.cfg.wiki_url.trim().is_empty() {
             match discover_book(&self.cfg.wiki_url) {
@@ -2297,10 +2314,12 @@ impl NexusApp {
                             self.music = load_music_catalog(&self.cfg);
                             self.rebuild_music_filter();
                             self.media_meta = load_media_meta(&self.cfg);
+                            self.media_timeline = self.media_meta.timeline.clone();
                             self.media_dirty = true;
                             self.research = load_research_catalog(&self.cfg);
                             self.vault_dir = PathBuf::from(self.cfg.expand(&self.cfg.vault_root));
                             self.refresh_vault();
+                            sync_remote_dbs_async(&self.cfg, self.db_sync_done.clone());
                             self.toast("Saved config and reloaded catalogs");
                         }
                         Err(e) => self.toast(e),
