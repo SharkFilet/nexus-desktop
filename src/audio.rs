@@ -16,6 +16,8 @@ use std::time::Duration;
 
 #[cfg(target_arch = "wasm32")]
 use crate::compat::Instant;
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen::prelude::wasm_bindgen;
 
 #[derive(Debug, Clone)]
 pub struct AudioSnapshot {
@@ -438,6 +440,22 @@ fn stream_audio(path: String, start_sec: f64, shared: Arc<SharedState>) {
 }
 
 #[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = nexusDemoAudio, js_name = play)]
+    fn demo_audio_play(track_idx: u32, volume: f32);
+
+    #[wasm_bindgen(js_namespace = nexusDemoAudio, js_name = setPaused)]
+    fn demo_audio_set_paused(paused: bool);
+
+    #[wasm_bindgen(js_namespace = nexusDemoAudio, js_name = setVolume)]
+    fn demo_audio_set_volume(volume: f32);
+
+    #[wasm_bindgen(js_namespace = nexusDemoAudio, js_name = stop)]
+    fn demo_audio_stop();
+}
+
+#[cfg(target_arch = "wasm32")]
 pub struct AudioPlayer {
     current_id: String,
     title: String,
@@ -476,6 +494,7 @@ impl AudioPlayer {
 
     pub fn set_volume(&mut self, vol: f32) {
         self.volume = vol.clamp(0.0, 1.5);
+        demo_audio_set_volume(self.volume);
     }
 
     pub fn play(
@@ -489,6 +508,11 @@ impl AudioPlayer {
         duration_sec: f64,
         start_sec: f64,
     ) {
+        let track_idx = track_id
+            .strip_prefix("demo-track-")
+            .and_then(|s| s.parse::<u32>().ok())
+            .map(|n| n.saturating_sub(1))
+            .unwrap_or(0);
         self.current_id = track_id;
         self.title = title;
         self.artist = artist;
@@ -499,6 +523,7 @@ impl AudioPlayer {
         self.paused = false;
         self.base_elapsed = start_sec.max(0.0);
         self.started_at = Some(Instant::now());
+        demo_audio_play(track_idx, self.volume);
     }
 
     fn current_elapsed(&self) -> f64 {
@@ -527,6 +552,7 @@ impl AudioPlayer {
             self.paused = false;
             self.started_at = Some(Instant::now());
         }
+        demo_audio_set_paused(paused);
     }
 
     pub fn toggle_pause(&mut self) {
@@ -556,6 +582,7 @@ impl AudioPlayer {
         self.album.clear();
         self.cover_path = None;
         self.duration_sec = 0.0;
+        demo_audio_stop();
     }
 
     pub fn snapshot(&self) -> AudioSnapshot {

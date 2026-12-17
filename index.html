@@ -49,6 +49,170 @@
   </div>
   <canvas id="nexus_canvas"></canvas>
   <script>
+    window.nexusDemoAudio = (() => {
+      let ctx = null;
+      let master = null;
+      let filter = null;
+      let padOsc = null;
+      let padSub = null;
+      let padGain = null;
+      let timer = null;
+      let step = 0;
+      let curVol = 0.85;
+      let curTrack = 0;
+      let isPlaying = false;
+      let isPaused = false;
+
+      const presets = [
+        { root: 48, scale: [0, 7, 12, 14, 19, 12], bpm: 92, wave: "triangle" }, // 1 Orbital Horizon
+        { root: 52, scale: [0, 4, 7, 11, 14, 7], bpm: 108, wave: "sine" },    // 2 Subspace Relay 47
+        { root: 45, scale: [0, 3, 7, 10, 12, 7], bpm: 84, wave: "triangle" }, // 3 Midnight Observatory
+        { root: 50, scale: [0, 5, 7, 12, 15, 7], bpm: 96, wave: "sine" },     // 4 Harborline Nocturne
+        { root: 55, scale: [0, 4, 7, 9, 12, 16], bpm: 118, wave: "sawtooth" },// 5 Quantum Lattice
+        { root: 43, scale: [0, 7, 10, 14, 17, 10], bpm: 78, wave: "triangle" },// 6 Velvet Tape Loop
+        { root: 53, scale: [0, 4, 7, 11, 12, 19], bpm: 104, wave: "sine" },   // 7 Solar Wind Prelude
+        { root: 46, scale: [0, 3, 7, 12, 15, 10], bpm: 86, wave: "triangle" },// 8 Cold Storage Walk
+        { root: 57, scale: [0, 2, 7, 9, 12, 14], bpm: 100, wave: "sine" },    // 9 Starlight Promenade
+        { root: 50, scale: [0, 7, 11, 14, 19, 11], bpm: 114, wave: "triangle" },// 10 Carrier Wave Nine
+        { root: 48, scale: [0, 4, 9, 12, 16, 12], bpm: 80, wave: "sine" },    // 11 Northern Timberline
+        { root: 41, scale: [0, 7, 10, 12, 15, 19], bpm: 110, wave: "sawtooth" },// 12 Warm Bias Drive
+      ];
+
+      const midiToHz = (m) => 440 * Math.pow(2, (m - 69) / 12);
+
+      function ensureCtx() {
+        if (!ctx) {
+          const AC = window.AudioContext || window.webkitAudioContext;
+          if (!AC) return null;
+          ctx = new AC();
+          filter = ctx.createBiquadFilter();
+          filter.type = "lowpass";
+          filter.frequency.value = 1550;
+          filter.Q.value = 0.7;
+          master = ctx.createGain();
+          master.gain.value = 0;
+          filter.connect(master);
+          master.connect(ctx.destination);
+        }
+        if (ctx.state === "suspended") {
+          ctx.resume().catch(() => {});
+        }
+        return ctx;
+      }
+
+      function clearSound() {
+        if (timer) {
+          clearInterval(timer);
+          timer = null;
+        }
+        [padOsc, padSub].forEach((o) => {
+          if (o) {
+            try { o.stop(); o.disconnect(); } catch (_) {}
+          }
+        });
+        if (padGain) {
+          try { padGain.disconnect(); } catch (_) {}
+        }
+        padOsc = null;
+        padSub = null;
+        padGain = null;
+      }
+
+      function triggerNote(freq, durSec, wave, amp) {
+        if (!ctx || !filter || isPaused || !isPlaying) return;
+        const now = ctx.currentTime;
+        const osc = ctx.createOscillator();
+        const g = ctx.createGain();
+        osc.type = wave;
+        osc.frequency.setValueAtTime(freq, now);
+        g.gain.setValueAtTime(0.0001, now);
+        g.gain.exponentialRampToValueAtTime(amp, now + 0.025);
+        g.gain.exponentialRampToValueAtTime(0.0001, now + durSec);
+        osc.connect(g);
+        g.connect(filter);
+        osc.start(now);
+        osc.stop(now + durSec + 0.03);
+      }
+
+      return {
+        play(trackIdx, volume) {
+          const c = ensureCtx();
+          if (!c || !master || !filter) return;
+          clearSound();
+          curTrack = Math.abs(trackIdx | 0) % presets.length;
+          curVol = Math.max(0, Math.min(1.5, volume || 0.85));
+          isPlaying = true;
+          isPaused = false;
+          step = 0;
+
+          const p = presets[curTrack];
+          const now = c.currentTime;
+          master.gain.cancelScheduledValues(now);
+          master.gain.setTargetAtTime(curVol * 0.22, now, 0.04);
+
+          // Warm ambient chord bed
+          padGain = c.createGain();
+          padGain.gain.setValueAtTime(0.28, now);
+          padGain.connect(filter);
+
+          padOsc = c.createOscillator();
+          padOsc.type = "sine";
+          padOsc.frequency.setValueAtTime(midiToHz(p.root), now);
+          padOsc.connect(padGain);
+          padOsc.start(now);
+
+          padSub = c.createOscillator();
+          padSub.type = "triangle";
+          padSub.frequency.setValueAtTime(midiToHz(p.root + 7) * 0.5, now);
+          padSub.connect(padGain);
+          padSub.start(now);
+
+          const stepMs = Math.round((60000 / p.bpm) / 2);
+          const tick = () => {
+            if (!isPlaying || isPaused) return;
+            const interval = p.scale[step % p.scale.length];
+            const octaveShift = step % 12 === 8 ? 12 : 0;
+            const amp = step % 4 === 0 ? 0.34 : 0.20;
+            triggerNote(midiToHz(p.root + 12 + interval + octaveShift), (stepMs / 1000) * 1.45, p.wave, amp);
+            step += 1;
+          };
+          tick();
+          timer = setInterval(tick, stepMs);
+        },
+
+        setPaused(paused) {
+          isPaused = !!paused;
+          if (!ctx || !master) return;
+          const now = ctx.currentTime;
+          if (isPaused) {
+            master.gain.setTargetAtTime(0.0, now, 0.03);
+            if (ctx.state === "running") {
+              ctx.suspend().catch(() => {});
+            }
+          } else if (isPlaying) {
+            ctx.resume().catch(() => {});
+            master.gain.setTargetAtTime(curVol * 0.22, now, 0.04);
+          }
+        },
+
+        setVolume(volume) {
+          curVol = Math.max(0, Math.min(1.5, volume || 0));
+          if (ctx && master && isPlaying && !isPaused) {
+            master.gain.setTargetAtTime(curVol * 0.22, ctx.currentTime, 0.03);
+          }
+        },
+
+        stop() {
+          isPlaying = false;
+          isPaused = false;
+          if (ctx && master) {
+            master.gain.setTargetAtTime(0.0, ctx.currentTime, 0.02);
+          }
+          clearSound();
+        },
+      };
+    })();
+
     const canvas = document.getElementById("nexus_canvas");
     const loading = document.getElementById("loading");
     const hideLoader = () => {
